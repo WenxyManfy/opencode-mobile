@@ -2,7 +2,7 @@ use crate::{Page, Phase, State};
 use rune::{
     Color, Cx, El, Icon, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input,
 };
-use rune_kit_core::Kit;
+use rune_kit_core::{Kit, Markdown, MarkdownStyle};
 use rune_theme_opencode::{icons, kit};
 use serde_json::json;
 
@@ -22,11 +22,11 @@ fn logo(k: &Kit) -> El {
         }))
 }
 
-fn label(value: impl Into<String>, style: TextStyle, color: Color) -> El {
+pub(crate) fn label(value: impl Into<String>, style: TextStyle, color: Color) -> El {
     text(value.into()).font(style).color(color)
 }
 
-fn action(name: &'static str, glyph: &'static Icon, k: &Kit) -> El {
+pub(crate) fn action(name: &'static str, glyph: &'static Icon, k: &Kit) -> El {
     el().key(name)
         .label(name)
         .focusable(true)
@@ -36,7 +36,7 @@ fn action(name: &'static str, glyph: &'static Icon, k: &Kit) -> El {
         .child(icon(glyph, 20.).color(k.c.icon_base))
 }
 
-fn button(name: &'static str, primary: bool, k: &Kit) -> El {
+pub(crate) fn button(name: &'static str, primary: bool, k: &Kit) -> El {
     let (bg, fg) = if primary {
         (k.c.bg_inverse, k.c.text_inverse)
     } else {
@@ -53,7 +53,13 @@ fn button(name: &'static str, primary: bool, k: &Kit) -> El {
         .child(label(name, k.ty.body_medium, fg))
 }
 
-fn field<F>(name: &'static str, value: &TextEdit, hint: &'static str, edit: F, k: &Kit) -> El
+pub(crate) fn field<F>(
+    name: &'static str,
+    value: &TextEdit,
+    hint: &'static str,
+    edit: F,
+    k: &Kit,
+) -> El
 where
     F: 'static + Fn(&mut State) -> &mut TextEdit,
 {
@@ -69,6 +75,7 @@ where
                 .w_full()
                 .h(46.)
                 .px(12.)
+                .py(12.)
                 .fill(k.c.layer_01)
                 .radius(8.)
                 .border(1., k.c.border_base)
@@ -83,10 +90,15 @@ fn header(s: &State, k: &Kit, wide: bool) -> El {
         Page::Chat => &s.session.title,
         Page::Sessions => "Сессии",
         Page::Provider => "Подключение модели",
-        Page::Files => "Файлы · Workspace",
+        Page::Files => "Файлы",
+        Page::Terminal => "Терминал",
+        Page::Manage(_) => "Свойства",
+        Page::Folder => "Новая папка",
+        Page::Delete(_) => "Удаление",
         Page::Discard { .. } => "Несохранённые изменения",
         Page::Editor { new: true } => "Новый файл",
-        Page::Editor { new: false } => &s.filename.text,
+        Page::Editor { new: false } => &s.files.name.text,
+        Page::Review { .. } => "Изменения",
     };
     let mut bar = row().w_full().px(4.).h(52.).center_y();
     if s.page != Page::Chat {
@@ -112,6 +124,19 @@ fn header(s: &State, k: &Kit, wide: bool) -> El {
     if s.page == Page::Chat {
         bar = bar
             .child(
+                action(
+                    "Терминал",
+                    if s.terminal.running() {
+                        &icons::TERMINAL_ACTIVE
+                    } else {
+                        &icons::TERMINAL
+                    },
+                    k,
+                )
+                .disabled(!s.ready())
+                .on_press(State::show_terminal),
+            )
+            .child(
                 action("Файлы", &icons::FOLDER, k)
                     .disabled(!s.ready())
                     .on_press(|s: &mut State| s.request(json!({"op":"files"}))),
@@ -121,6 +146,19 @@ fn header(s: &State, k: &Kit, wide: bool) -> El {
                     .disabled(!s.ready())
                     .on_press(|s: &mut State| s.page = Page::Provider),
             );
+    }
+    if s.page == Page::Files {
+        bar = crate::files::toolbar(bar, s, k);
+    }
+    if s.page == Page::Terminal {
+        bar = crate::terminal::toolbar(bar, s, k);
+    }
+    if matches!(s.page, Page::Editor { .. }) {
+        bar = bar.child(
+            action("Посмотреть изменения", &icons::REVIEW, k)
+                .disabled(!s.ready() || !s.files.can_review())
+                .on_press(State::review),
+        );
     }
     if !wide && (s.page == Page::Chat || s.page == Page::Sessions) {
         bar = bar.child(
@@ -235,16 +273,66 @@ fn chat(s: &State, k: &Kit, width: f32, compact: bool) -> El {
             .gap(18.)
             .scroll(ScrollSpec::stick_bottom())
             .children(s.session.messages.iter().enumerate().map(|(i, m)| {
-                let body = label(&m.text, k.ty.body, k.c.text_base)
-                    .selectable(true)
-                    .wrap()
-                    .w_full();
                 if m.role == "user" {
-                    body.key(format!("msg-{i}"))
+                    label(&m.text, k.ty.body, k.c.text_base)
+                        .selectable(true)
+                        .wrap()
+                        .w_full()
+                        .key(format!("msg-{i}"))
                         .padding(14.)
                         .fill(k.c.layer_02)
                         .radius(12.)
                 } else {
+                    let available = (width - 2. * margin - 8.).max(80.);
+                    let style = MarkdownStyle::from_kit(k)
+                        .body_font(k.ty.body)
+                        .inline_code_font(1., 530.)
+                        .inline_code_pad(4.)
+                        .code_block(k.c.layer_01, k.c.border_base)
+                        .code_block_font(k.ty.mono)
+                        .quote(k.c.border_base, 0.5, 8., k.c.text_muted)
+                        .text_width(available);
+                    let dark = k.dark;
+                    let body = Markdown::new(&m.text)
+                        .key(format!("answer-{i}"))
+                        .selectable(true)
+                        .streaming(s.generating() && i + 1 == s.session.messages.len())
+                        .wrap_anywhere(true)
+                        .scroll_wide(true)
+                        .wrap_code(available < 560.)
+                        .code_frame_key((i, dark))
+                        .code_frame(move |card, frame| {
+                            let k = kit(dark);
+                            let code = frame.source.to_owned();
+                            col()
+                                .w_full()
+                                .key(format!("code-{i}-{}", frame.index))
+                                .child(
+                                    row()
+                                        .center_y()
+                                        .w_full()
+                                        .pl(10.)
+                                        .child(
+                                            label(
+                                                frame.language.unwrap_or("Код"),
+                                                k.ty.small,
+                                                k.c.text_muted,
+                                            )
+                                            .truncate()
+                                            .grow(1.)
+                                            .min_w(0.),
+                                        )
+                                        .child(
+                                            action("Копировать код", &icons::COPY, k)
+                                                .key(format!("code-copy-{i}-{}", frame.index))
+                                                .on_press(move |_: &mut State, tx: &mut Tx| {
+                                                    tx.copy(code.clone())
+                                                }),
+                                        ),
+                                )
+                                .child(card)
+                        })
+                        .render(&style);
                     col()
                         .key(format!("msg-{i}"))
                         .w_full()
@@ -416,83 +504,6 @@ fn provider(s: &State, k: &Kit) -> El {
     form
 }
 
-fn files(s: &State, k: &Kit) -> El {
-    col()
-        .grow(1.)
-        .min_h(0.)
-        .w_full()
-        .px(14.)
-        .gap(10.)
-        .child(
-            button("Создать файл", true, k)
-                .disabled(!s.ready())
-                .on_press(|s: &mut State| {
-                    s.filename = TextEdit::default();
-                    s.document = TextEdit::default();
-                    s.original.clear();
-                    s.page = Page::Editor { new: true };
-                }),
-        )
-        .child(label(
-            "Корень Workspace · UTF-8 · до 128 КБ",
-            k.ty.ui,
-            k.c.text_muted,
-        ))
-        .child(
-            col()
-                .grow(1.)
-                .min_h(0.)
-                .w_full()
-                .scroll(ScrollSpec::default())
-                .children(s.files.iter().map(|name| {
-                    let path = name.clone();
-                    row()
-                        .h(46.)
-                        .w_full()
-                        .gap(10.)
-                        .center_y()
-                        .disabled(!s.ready())
-                        .child(icon(&icons::CODE, 18.).color(k.c.icon_muted))
-                        .child(label(name, k.ty.body, k.c.text_base).truncate().grow(1.))
-                        .on_press(move |s: &mut State| s.request(json!({"op":"read","path":path})))
-                })),
-        )
-}
-
-fn editor(s: &State, k: &Kit, new: bool) -> El {
-    let mut page = col().grow(1.).min_h(0.).w_full().padding(12.).gap(12.);
-    if new {
-        page = page.child(field(
-            "Имя файла",
-            &s.filename,
-            "main.ts",
-            |s| &mut s.filename,
-            k,
-        ));
-    }
-    let input = text_input(&s.document, k.ty.mono)
-        .key("document")
-        .label("Текст файла")
-        .grow(1.)
-        .min_h(0.)
-        .w_full()
-        .padding(12.)
-        .radius(10.)
-        .border(1., k.c.border_base)
-        .fill(k.c.layer_01)
-        .color(k.c.text_base)
-        .return_inserts_newline(true)
-        .on_edit(|s: &mut State| &mut s.document);
-    let save = button("Сохранить", true, k)
-        .w_full()
-        .disabled(!s.ready() || s.filename.text.trim().is_empty())
-        .on_press(move |s: &mut State| {
-            let mode = if new { "new" } else { "edit" };
-            s.request(json!({"op":"save","path":s.filename.text,"text":s.document.text,"id":mode}));
-        });
-    page.child(input).child(save)
-}
-
 pub fn screen(s: &State, cx: &mut Cx<State>) -> El {
     let k = kit(cx.system_dark());
     let [top, right, bottom, left] = cx.safe_area();
@@ -534,6 +545,14 @@ pub fn screen(s: &State, cx: &mut Cx<State>) -> El {
     if wide {
         canvas = canvas.child(sessions(s, k, true));
     }
+    if s.page != Page::Chat {
+        canvas = canvas.on_back_gesture(|s: &mut State, event, _| {
+            if event == rune::BackGestureEvent::Committed && s.ready() {
+                s.navigate_back();
+            }
+            true
+        });
+    }
     let mut body = col().h_full().grow(1.).min_w(0.).child(header(s, k, wide));
     if !s.notice.is_empty() {
         body = body.child(
@@ -552,8 +571,11 @@ pub fn screen(s: &State, cx: &mut Cx<State>) -> El {
             .min_h(0.)
             .child(sessions(s, k, false)),
         Page::Provider => provider(s, k),
-        Page::Files => files(s, k),
-        Page::Editor { new } => editor(s, k, new),
+        Page::Files => crate::files::view(s, k),
+        Page::Folder | Page::Manage(_) | Page::Delete(_) => crate::files::manage(s, k),
+        Page::Editor { new } => crate::files::editor(s, k, new, compact),
+        Page::Review { .. } => crate::files::review(s, k, width),
+        Page::Terminal => crate::terminal::view(s, k, compact),
         Page::Discard { .. } => col()
             .w_full()
             .center()

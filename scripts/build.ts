@@ -57,8 +57,32 @@ async function runtime() {
     "Desktop.txt": "upstream/opencode/packages/desktop/LICENSE",
     "Inter.txt": "upstream/rune/themes/opencode/assets/fonts/Inter-LICENSE.txt",
     "IBM-Plex-Mono.txt": "upstream/rune/themes/opencode/assets/fonts/IBMPlexMono-LICENSE.txt",
+    "Highlights.md": "upstream/rune/crates/rune-highlights/vendor/LICENSE.md",
   }
   for (const [name, file] of Object.entries(files)) copyFileSync(file, join(notices, name))
+}
+
+function terminalLicenses() {
+  const packages: { name: string; manifest_path: string }[] = JSON.parse(
+    run([
+      "cargo",
+      `+${versions.rust}`,
+      "metadata",
+      "--format-version=1",
+      "--locked",
+      "--offline",
+      "--filter-platform",
+      "aarch64-linux-android",
+    ]),
+  ).packages
+  for (const name of ["vt100", "vte", "unicode-width", "arrayvec"]) {
+    const pkg = packages.find((p) => p.name === name)
+    if (!pkg) throw Error(`Missing Rust dependency: ${name}`)
+    copyFileSync(
+      join(dirname(pkg.manifest_path), name === "vt100" ? "LICENSE" : "LICENSE-MIT"),
+      join(notices, `${name}.txt`),
+    )
+  }
 }
 
 function pack() {
@@ -115,6 +139,7 @@ dirs(libs, notices, dirname(key), dirname(apk))
 await Promise.all([bundle(), runtime()])
 copyFileSync(join(root, "versions.json"), join(staging, "assets", "versions.json"))
 native()
+terminalLicenses()
 dex()
 pack()
 await verify(candidate, true)

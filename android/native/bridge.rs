@@ -7,6 +7,31 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
+#[derive(Default, Deserialize)]
+pub struct Listing {
+    pub path: String,
+    pub items: Vec<Entry>,
+    pub offset: usize,
+    #[serde(rename = "pageSize")]
+    pub page_size: usize,
+    pub total: usize,
+    pub skipped: usize,
+}
+
+#[derive(Deserialize)]
+pub struct Entry {
+    pub name: String,
+    pub folder: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PtyEvent {
+    Open,
+    Data,
+    Exit,
+}
+
 #[derive(Deserialize)]
 pub struct Session {
     pub id: String,
@@ -35,13 +60,16 @@ pub struct Snapshot {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Event {
     State(Snapshot),
-    Files {
-        items: Vec<String>,
-    },
+    Files(Listing),
     File {
         path: String,
         text: String,
+        revision: String,
         saved: bool,
+    },
+    Pty {
+        event: PtyEvent,
+        text: String,
     },
     Delta {
         text: String,

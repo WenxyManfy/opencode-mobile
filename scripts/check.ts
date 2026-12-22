@@ -49,6 +49,8 @@ export async function verify(path: string, compareBundle = false) {
   }
   const entries = run(["jar", "tf", path]).split(/\r?\n/)
   assert.ok(entries.includes("classes.dex") && entries.includes("assets/licenses/Bun.md"))
+  for (const name of ["Highlights.md", "vt100.txt", "vte.txt", "unicode-width.txt", "arrayvec.txt"])
+    assert.ok(entries.includes(`assets/licenses/${name}`), `Missing license: ${name}`)
   assert.ok(!entries.some((x) => /\.(jks|keystore|env|pem)$/i.test(x)))
   const dir = join(work, "verify")
   rmSync(dir, { recursive: true, force: true })

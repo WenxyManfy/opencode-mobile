@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "resolveJsonModule": true
   },
-  "include": ["runtime/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts"]
+  "include": ["runtime/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts", ".opencode/plugins/**/*.ts"]
 }

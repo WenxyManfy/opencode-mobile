@@ -1,7 +1,9 @@
-import { mkdir, lstat } from "node:fs/promises"
+import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { connection, openHost, transcript, type Connection } from "./host"
+import { workspace, WorkspaceError, type FileCommand } from "./workspace"
+import { LocalTerminal, type TerminalCommand } from "./terminal"
 import versions from "../versions.json"
 
 const home = process.env.OCM_HOME
@@ -25,6 +27,7 @@ let current = (await list()).data[0] ?? (await create())
 function emit(data: object) {
   process.stdout.write(JSON.stringify(data) + "\n")
 }
+const terminal = new LocalTerminal(home, directory, emit)
 async function snapshot() {
   const sessions = (await list()).data.map(({ id, title }) => ({ id, title }))
   const messages = await transcript(host, current.id)
@@ -82,16 +85,19 @@ async function chat(text: string, provider: Connection, agent: string) {
   }
 }
 
-type Request = Connection & {
-  op: string
-  id: string
-  path: string
-  text: string
-  agent: string
-  allow: boolean
-}
+type Request = Connection &
+  FileCommand &
+  TerminalCommand & {
+    op: string
+    id: string
+    path: string
+    text: string
+    agent: string
+    allow: boolean
+  }
 async function dispatch(req: Request) {
   const sessionID = current.id
+  if (req.op.startsWith("term-")) return terminal.handle(req)
   if (req.op === "stop") return host.sessions.interrupt({ sessionID })
   if (req.op === "reply")
     return host.permission.reply({
@@ -133,31 +139,13 @@ async function dispatch(req: Request) {
         })
       return
     }
-    case "files": {
-      const items = (await host.file.list({ location })).data
-        .filter((x) => x.type === "file")
-        .map((x) => x.path)
-        .slice(0, 200)
-      return emit({ type: "files", items })
-    }
+    case "files":
+    case "mkdir":
+    case "rename":
+    case "remove":
     case "read":
-    case "save": {
-      const path = req.path?.trim()
-      if (!path || !/^[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,119}$/u.test(path)) throw Error("name")
-      const file = await lstat(join(directory, path)).catch((err) => {
-        if (err.code !== "ENOENT") throw err
-      })
-      if (file && (!file.isFile() || file.size > 128 * 1024)) throw Error("file")
-      if (req.op === "save") {
-        const bytes = new TextEncoder().encode(req.text)
-        if (bytes.length > 128 * 1024 || (req.id === "new" && file)) throw Error("file")
-        await host.experimental.file.write({ location, path, payload: bytes })
-      }
-      const bytes = await host.file.read({ location, path })
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
-      if (text.includes("\0")) throw Error("binary")
-      return emit({ type: "file", path, text, saved: req.op === "save" })
-    }
+    case "save":
+      return emit(await workspace(directory, req))
     default:
       throw Error("unknown")
   }
@@ -174,17 +162,20 @@ try {
       op = request.op
       if (op === "quit") break
       await dispatch(request)
-    } catch {
+    } catch (error) {
       const text =
-        op === "connect"
-          ? "Проверьте HTTPS-адрес, модель и ключ."
-          : op === "save" || op === "read"
-            ? "Проверьте имя и размер файла (UTF-8, до 128 КБ). Имя нового файла должно быть уникальным."
-            : "Не удалось выполнить операцию."
+        error instanceof WorkspaceError
+          ? error.message
+          : op === "connect"
+            ? "Проверьте HTTPS-адрес, модель и ключ."
+            : op === "save" || op === "read"
+              ? "Проверьте имя и размер файла (UTF-8, до 128 КБ). Имя нового файла должно быть уникальным."
+              : "Не удалось выполнить операцию."
       emit({ type: "error", text })
     }
   }
 } finally {
+  terminal.dispose()
   if (running) await host.sessions.interrupt({ sessionID: current.id }).catch(() => {})
   await running
   await host.close()

@@ -48,7 +48,7 @@ try {
   )
   assert.notEqual(first.id, second.id)
   assert.equal(saved.text, "Привет Android", JSON.stringify(saved))
-  assert.ok(files.items.includes("Тест.txt"))
+  assert.deepEqual(files.items, [{ name: "Тест.txt", folder: false }])
   assert.equal(invalid.type, "error")
   assert.equal(readFileSync(join(home, "projects", "Workspace", "Тест.txt"), "utf8"), saved.text)
   const [restored, selected, file, bad, duplicate] = run(

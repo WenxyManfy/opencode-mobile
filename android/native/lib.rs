@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod bridge;
+mod files;
+mod terminal;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -16,7 +18,14 @@ enum Page {
     Sessions,
     Provider,
     Files,
+    Folder,
+    Manage(usize),
+    Delete(usize),
+    Terminal,
     Editor {
+        new: bool,
+    },
+    Review {
         new: bool,
     },
     Discard {
@@ -51,10 +60,8 @@ struct State {
     key: TextEdit,
     responses: bool,
     plan: bool,
-    files: Vec<String>,
-    filename: TextEdit,
-    document: TextEdit,
-    original: String,
+    files: files::Browser,
+    terminal: terminal::Terminal,
     notice: String,
 }
 
@@ -129,16 +136,30 @@ impl State {
             self.key.clear();
         }
         self.page = match self.page {
-            Page::Editor { new } if self.document.text != self.original => Page::Discard { new },
+            Page::Editor { new } if self.files.dirty(new) => Page::Discard { new },
+            Page::Review { new } => {
+                self.files.diff = Default::default();
+                Page::Editor { new }
+            }
             Page::Discard { new } => Page::Editor { new },
-            Page::Editor { .. } => Page::Files,
+            Page::Editor { .. } | Page::Manage(_) | Page::Folder => Page::Files,
+            Page::Delete(i) => Page::Manage(i),
+            Page::Files if !self.files.list.path.is_empty() => {
+                let parent = self.files.list.path.rsplit_once('/').map_or("", |(p, _)| p);
+                self.request(json!({"op":"files", "path":parent}));
+                Page::Files
+            }
             _ => Page::Chat,
         };
     }
     fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
-        let mut changed = false;
-        while let Some(event) = self.bridge.as_ref().and_then(|b| b.output.try_recv().ok()) {
-            changed = true;
+        let mut count = 0;
+        let mut units = 0;
+        while count < 64 && units < 65536 {
+            let Some(event) = self.bridge.as_ref().and_then(|b| b.output.try_recv().ok()) else {
+                break;
+            };
+            count += 1;
             match event {
                 Event::State(snapshot) => {
                     if snapshot.id != self.session.id {
@@ -151,21 +172,28 @@ impl State {
                     self.notice.clear();
                     tx.scroll_to_bottom("messages");
                 }
-                Event::Files { items } => {
-                    self.files = items;
+                Event::Files(list) => {
+                    self.files.loaded(list);
                     self.phase = Phase::Ready;
                     self.page = Page::Files;
                 }
-                Event::File { path, text, saved } => {
-                    self.filename = TextEdit::new(path);
-                    self.original = text.clone();
-                    self.document = TextEdit::new(text);
+                Event::File {
+                    path,
+                    text,
+                    revision,
+                    saved,
+                } => {
+                    self.files.open(path, text, revision);
                     self.phase = Phase::Ready;
                     if saved {
-                        self.request(json!({"op":"files"}));
+                        self.page = Page::Files;
+                        self.refresh();
                     } else {
                         self.page = Page::Editor { new: false };
                     }
+                }
+                Event::Pty { event, text } => {
+                    units += self.terminal.receive(event, text);
                 }
                 Event::Delta { text } => {
                     if let Some(last) = self
@@ -196,10 +224,20 @@ impl State {
                 Event::Offline(reason) => {
                     self.phase = Phase::Offline(reason);
                     self.bridge = None;
+                    self.terminal = terminal::Terminal::default();
                 }
             }
         }
-        changed
+        if units > 0 && self.bridge.is_some() {
+            self.terminal.update_history();
+            self.write(json!({"op":"term-ack", "units":units}));
+        }
+        if (count == 64 || units >= 65536)
+            && let Some(wake) = &self.wake
+        {
+            wake();
+        }
+        count > 0
     }
 }
 
@@ -249,7 +287,56 @@ pub fn preview() {
         };
         spec.scenes = &[
             ("provider", |s| s.page = Page::Provider),
-            ("editor", |s| s.page = Page::Editor { new: true }),
+            ("editor", |s| {
+                s.page = Page::Editor { new: false };
+                s.files.list.path = "src".into();
+                s.files.open("src/main.ts".into(), "export function greet(name: string) {\n  return `Привет, ${name}!`\n}\n\nconsole.log(greet(\"Android\"))\n".into(), String::new());
+                s.files.document = TextEdit::new(
+                    "// Точка входа\nexport function greet(name: string) {\n  return `Привет, ${name}!`\n}\n\nconsole.log(greet(\"Android\"))\n",
+                );
+            }),
+            ("review", |s| {
+                s.page = Page::Editor { new: false };
+                s.files.list.path = "src".into();
+                s.files.open(
+                    "src/main.ts".into(),
+                    "function greet(name: string) {\n  return `Привет, ${name}!`\n}\n".into(),
+                    String::new(),
+                );
+                s.files.document = TextEdit::new(
+                    "export function greet(name: string) {\n  return `Привет, ${name}!`\n}\n\nconsole.log(greet(\"Android\"))\n",
+                );
+                s.review();
+            }),
+            ("terminal", terminal::example),
+            ("files", |s| {
+                s.page = Page::Files;
+                s.files.list.items = [
+                    ("assets", true),
+                    ("src", true),
+                    ("tests", true),
+                    (".gitignore", false),
+                    ("bun.lock", false),
+                    ("package.json", false),
+                    ("README.md", false),
+                    ("tsconfig.json", false),
+                ]
+                .into_iter()
+                .map(|(name, folder)| bridge::Entry {
+                    name: name.into(),
+                    folder,
+                })
+                .collect();
+                s.files.list.total = s.files.list.items.len();
+            }),
+            ("markdown", |s| {
+                s.session.title = "Функция приветствия".into();
+                s.session.sessions[0].title = s.session.title.clone();
+                s.session.messages = vec![
+                    Message {role: "user".into(), text: "Как вывести приветствие на TypeScript?".into()},
+                    Message {role: "assistant".into(), text: "Создайте файл `src/main.ts` и добавьте функцию **greet**:\n\n```ts\nfunction greet(name: string) {\n  return `Привет, ${name}!`\n}\n\nconsole.log(greet(\"Android\"))\n```\n\nНа экране появится `Привет, Android!`.".into()},
+                ];
+            }),
         ];
     }
     App::new(spec).run();
