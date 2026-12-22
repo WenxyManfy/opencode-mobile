@@ -1,0 +1,314 @@
+// The server's PersistentPty service and WebSocket handlers stay intact. Replace the separate
+// desktop daemon with Bun's native PTY handles, owned by this server's Effect scope.
+import { Effect } from "effect"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+
+export const available = true
+export function resolveBinary(): never {
+  throw Error("External PTY daemon is not installed")
+}
+type Input = {
+  op: string
+  id: number
+  mode?: string
+  cwd: string
+  title: string | null
+  group_id: string
+  cols: number
+  rows: number
+  attachment_id?: string
+  data_base64: string
+  program: string
+  args: string[]
+  env?: Record<string, string>
+}
+type Client = {
+  cursor: number
+  attachmentID: string
+  role: "controller" | "observer"
+  takeover?: boolean
+  onEvent: (event: object) => void
+  onEnd: () => void
+}
+const historyLimit = 256 * 1024
+const fault = (message: string, kind = "request") => Object.assign(Error(message), { kind })
+
+// Adapter for the non-persistent /api/pty endpoints. Bun includes its own PTY implementation;
+// the desktop bun-pty package expects an external native module that Android cannot load.
+export function spawn(
+  file: string,
+  args: string[],
+  opts: { name: string; cols?: number; rows?: number; cwd?: string; env?: Record<string, string> },
+) {
+  const dataHandlers = new Set<(s: string) => void>()
+  const exitHandlers = new Set<(e: { exitCode: number }) => void>()
+  const decoder = new TextDecoder()
+  const proc = Bun.spawn([file, ...args], {
+    cwd: opts.cwd,
+    env: opts.env,
+    terminal: {
+      name: opts.name,
+      cols: opts.cols ?? 80,
+      rows: opts.rows ?? 24,
+      data(_, bytes) {
+        const text = decoder.decode(bytes, { stream: true })
+        for (const send of dataHandlers) send(text)
+      },
+    },
+  })
+  void proc.exited.then((exitCode) => {
+    const tail = decoder.decode()
+    if (tail) for (const send of dataHandlers) send(tail)
+    for (const end of exitHandlers) end({ exitCode })
+    if (!proc.terminal?.closed) proc.terminal?.close()
+  })
+  return {
+    pid: proc.pid,
+    onData(fn: (s: string) => void) {
+      dataHandlers.add(fn)
+      return { dispose: () => dataHandlers.delete(fn) }
+    },
+    onExit(fn: (e: { exitCode: number }) => void) {
+      exitHandlers.add(fn)
+      return { dispose: () => exitHandlers.delete(fn) }
+    },
+    write(data: string) {
+      proc.terminal?.write(data)
+    },
+    resize(cols: number, rows: number) {
+      proc.terminal?.resize(cols, rows)
+    },
+    kill() {
+      proc.kill()
+    },
+  }
+}
+
+function open(input: Input, id: number) {
+  const windows = process.platform === "win32"
+  const system = process.env.SystemRoot ?? "C:\\Windows"
+  const defaultShell = windows
+    ? join(system, "System32", "cmd.exe")
+    : existsSync("/system/bin/sh")
+      ? "/system/bin/sh"
+      : "/bin/sh"
+  const shell = input.program || defaultShell
+  const home = process.env.OCM_HOME!
+  const args = input.args?.length ? input.args : shell === defaultShell ? (windows ? ["/d"] : ["-i"]) : []
+  const env = {
+    HOME: home,
+    TERM: "xterm-256color",
+    LANG: "C.UTF-8",
+    SHELL: defaultShell,
+    PATH: process.env.PATH,
+    TMPDIR: process.env.TMPDIR ?? home,
+    ...(windows
+      ? { USERPROFILE: home, SystemRoot: system, TMP: home, TEMP: home, COMSPEC: defaultShell }
+      : { ANDROID_ROOT: "/system", ANDROID_DATA: "/data" }),
+    ...input.env,
+  }
+  const clients = new Set<Client>()
+  let controller: string | undefined
+  let generation = 0
+  const buffer = Buffer.alloc(historyLimit)
+  const size = { cols: input.cols, rows: input.rows }
+  const info = {
+    id,
+    mode: "pty",
+    pid: 0,
+    command: [shell, ...args],
+    cwd: input.cwd,
+    group_id: input.group_id,
+    lifecycle: { status: "running" } as { status: string; exit_code?: number },
+    output_head: 0,
+    output_tail: 0,
+    started_at: Date.now(),
+    pty: {
+      title: input.title ?? "Terminal",
+      user_title: null as string | null,
+      foreground_process: null,
+      ...size,
+    },
+  }
+  const emit = (event: object) => {
+    for (const c of clients) c.onEvent(event)
+  }
+  const replay = (start: number) => {
+    const count = info.output_tail - start
+    const offset = start % historyLimit
+    return offset + count <= historyLimit
+      ? Buffer.from(buffer.subarray(offset, offset + count))
+      : Buffer.concat([buffer.subarray(offset), buffer.subarray(0, offset + count - historyLimit)])
+  }
+  const proc = Bun.spawn([shell, ...args], {
+    cwd: input.cwd,
+    env,
+    terminal: {
+      ...size,
+      name: env.TERM,
+      data(_, bytes) {
+        const data = Buffer.from(bytes)
+        const start = info.output_tail
+        info.output_tail += data.length
+        info.output_head = Math.max(0, info.output_tail - historyLimit)
+        const tail = data.subarray(-historyLimit)
+        const offset = (info.output_tail - tail.length) % historyLimit
+        tail.copy(buffer, offset)
+        if (offset + tail.length > historyLimit) tail.copy(buffer, 0, historyLimit - offset)
+        emit({ type: "output", start, end: info.output_tail, data })
+      },
+    },
+  })
+  info.pid = proc.pid
+  void proc.exited.then((code) => {
+    info.lifecycle = { status: "exited", exit_code: code }
+    emit({ type: "exited", exitCode: code, finalOffset: info.output_tail })
+    for (const c of clients) c.onEnd()
+    clients.clear()
+    if (!proc.terminal?.closed) proc.terminal?.close()
+  })
+  function claim(id: string) {
+    if (id === controller) return
+    controller = id
+    emit({ type: "controller_changed", attachmentID: id, generation: ++generation })
+  }
+  return {
+    info,
+    stop() {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill()
+    },
+    command(cmd: Input) {
+      if (cmd.op === "snapshot" || cmd.op === "read_rows") {
+        const checkpoint = replay(info.output_head)
+        // The native Ghostty renderer consumes the VT stream. Plain text is for terminal/read.
+        const lines = Bun.stripANSI(checkpoint.toString("utf8"))
+          .split(/\r?\n/)
+          .slice(-(cmd.rows ?? info.pty.rows))
+        const cursor = {
+          cursor_x: Bun.stringWidth(lines.at(-1) ?? "") % info.pty.cols,
+          cursor_y: Math.min(info.pty.rows, lines.length) - 1,
+        }
+        if (cmd.op === "read_rows") return { type: "rows", process: info, lines, ...cursor }
+        return {
+          type: "snapshot",
+          process: info,
+          checkpoint_base64: checkpoint.toString("base64"),
+          text: lines.join("\n"),
+          ...cursor,
+        }
+      }
+      if (cmd.op === "rename") info.pty.user_title = cmd.title
+      else if (["resize", "control", "input"].includes(cmd.op)) {
+        if (
+          cmd.attachment_id &&
+          !Array.from(clients).some((c) => c.attachmentID === cmd.attachment_id && c.role === "controller")
+        )
+          throw fault("Read-only or detached terminal")
+        if (cmd.attachment_id && cmd.op !== "resize") claim(cmd.attachment_id)
+        if (cmd.attachment_id && cmd.attachment_id !== controller) throw fault("Inactive terminal attachment")
+        if (cmd.cols !== info.pty.cols || cmd.rows !== info.pty.rows) {
+          proc.terminal?.resize(cmd.cols, cmd.rows)
+          info.pty.cols = cmd.cols
+          info.pty.rows = cmd.rows
+          emit({
+            type: "resized",
+            cols: cmd.cols,
+            rows: cmd.rows,
+            generation,
+            checkpoint: replay(info.output_head),
+          })
+        }
+        if (cmd.op === "input") proc.terminal?.write(Buffer.from(cmd.data_base64, "base64"))
+      } else throw fault("Unsupported PTY operation")
+      return { type: "ok" }
+    },
+    subscribe(c: Client) {
+      if (c.role === "controller" && (!controller || c.takeover)) claim(c.attachmentID)
+      const start = Math.min(Math.max(c.cursor, info.output_head), info.output_tail)
+      const end = info.output_tail
+      return {
+        terminal: info,
+        role: controller === c.attachmentID ? "controller" : "observer",
+        generation,
+        replay: {
+          requestedOffset: c.cursor,
+          availableOffset: info.output_head,
+          endOffset: end,
+          truncated: c.cursor < info.output_head,
+          data: replay(start),
+        },
+        activate() {
+          clients.add(c)
+          if (info.output_tail > end)
+            c.onEvent({
+              type: "output",
+              start: end,
+              end: info.output_tail,
+              data: replay(Math.max(end, info.output_head)),
+            })
+          if (info.lifecycle.status === "exited") {
+            c.onEvent({ type: "exited", exitCode: info.lifecycle.exit_code, finalOffset: info.output_tail })
+            c.onEnd()
+          }
+        },
+        detach() {
+          clients.delete(c)
+          if (controller === c.attachmentID) controller = undefined
+        },
+      }
+    },
+  }
+}
+
+export const mobileTransport = Effect.fnUntraced(function* () {
+  const terminals = new Map<number, ReturnType<typeof open>>()
+  let next = 1
+  function find(id: number) {
+    const term = terminals.get(id)
+    if (!term) throw fault("No such PTY")
+    return term
+  }
+  const shutdown = Effect.sync(() => {
+    for (const t of terminals.values()) t.stop()
+    terminals.clear()
+    return { type: "ok" }
+  })
+  yield* Effect.addFinalizer(() => shutdown)
+  function request(input: Input) {
+    return Effect.try({
+      try: () => {
+        if (input.op === "list")
+          return {
+            type: "processes",
+            processes: input.mode === "pipe" ? [] : Array.from(terminals.values(), (t) => t.info),
+          }
+        if (input.op === "create_pty") {
+          if (terminals.size >= 16) throw fault("Terminal limit reached")
+          const term = open(input, next++)
+          terminals.set(term.info.id, term)
+          return { type: "created", process: term.info }
+        }
+        if (input.op.endsWith("pipe") || input.op.includes("_pipe_"))
+          throw fault("No external daemon", "connect")
+        const term = find(input.id)
+        if (input.op === "get") return { type: "process", process: term.info }
+        if (input.op === "terminate") {
+          terminals.delete(input.id)
+          term.stop()
+          return { type: "ok" }
+        }
+        return term.command(input)
+      },
+      catch: (e) => e,
+    })
+  }
+  return {
+    request,
+    requestIfRunning: request,
+    shutdown,
+    handoff: Effect.succeed(null),
+    wait: () => Effect.fail(fault("No external daemon", "connect")),
+    subscribe: (id: number, c: Client) => Effect.try({ try: () => find(id).subscribe(c), catch: (e) => e }),
+  }
+})

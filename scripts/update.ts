@@ -105,7 +105,12 @@ async function update() {
   if (cloneSource(cwd, "rune", pins.rune, rehearsal) !== pins.rune) throw Error("Unexpected Rune revision")
   run(["git", "submodule", "init"], cwd)
   const pkg = JSON.parse(read("package.json"))
-  pkg.dependencies["@opencode/sdk"] = next
+  const effect = JSON.parse(read("upstream/opencode/package.json")).workspaces?.catalog?.effect
+  if (typeof effect !== "string" || !version.test(effect)) throw Error("Review OpenCode's Effect version")
+  pkg.dependencies["@effect/platform-bun"] = effect
+  pkg.dependencies.effect = effect
+  pkg.dependencies["@opencode/server"] = next
+  pkg.devDependencies["@opencode/sdk"] = next
   for (const [file, value] of Object.entries({
     "versions.json": { ...current, ...pins, commit, opencode: next },
     "package.json": pkg,
@@ -121,7 +126,6 @@ async function update() {
   if (old === updated) throw Error("versionCode missing")
   writeFileSync(join(cwd, manifest), updated)
   step(cwd, [process.execPath, "install", "--ignore-scripts", ...(rehearsal ? ["--frozen-lockfile"] : [])])
-  if (!rehearsal) step(cwd, ["cargo", `+${pins.rust}`, "fetch", "--target", "aarch64-linux-android"])
   for (const task of ["test", "build", "check"]) step(cwd, [process.execPath, "run", task])
   if (rehearsal) {
     rmSync(cwd, { recursive: true, force: true, maxRetries: 3 })

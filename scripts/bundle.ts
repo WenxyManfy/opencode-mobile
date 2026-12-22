@@ -3,24 +3,82 @@ import { mkdirSync } from "node:fs"
 import { root } from "./native"
 
 export const assets = join(root, ".build", "assets")
-export const entry = join(assets, "runtime.mjs")
+export const service = join(assets, "server.mjs")
 
-// The SDK exposes portable fallbacks for optional desktop native modules.
-// Keep Bun's SQLite, JS runtime, HTTP and TLS adapters.
-const portable = new Set(["#pty", "#persistent-pty-binary", "#fff", "#claude-agent-sdk", "#photon-wasm"])
+// Keep OpenCode's dispatch, auth, scopes and all handlers. Effect's Node upgrade path expects a
+// Node socket; use its native Bun listener for HTTP, SSE and WebSocket requests on both platforms.
+function listener(source: string) {
+  const code = source
+    .replace('import { createServer } from "node:http";', "")
+    .replace(
+      'import { NodeHttpServer } from "@effect/platform-node";',
+      'import { BunHttpServer } from "@effect/platform-bun";',
+    )
+    .replaceAll("NodeHttpServer.layerHttpServices", "BunHttpServer.layerHttpServices")
+    .replace(
+      /const server = createServer\(\);[^]*?return \{ http, server, scope: serverScope \};/,
+      `return yield* Effect.gen(function* () {
+      const http = yield* BunHttpServer.make({ hostname, port, gracefulShutdownTimeout: "1 second" });
+      const server = { address: () => ({address:hostname, port:http.address.port, family:"IPv4"}) };
+      return { http, server, scope: serverScope };`,
+    )
+    // BunHttpServer closes its own connections with the listener's scope.
+    .replace(", Effect.andThen(Effect.sync(() => bound.server.closeAllConnections()))", "")
+  if (
+    !code.includes("import { BunHttpServer }") ||
+    !code.includes("yield* BunHttpServer.make(") ||
+    code.includes("closeAllConnections") ||
+    code.includes("NodeHttpServer.make(")
+  )
+    throw Error("Review ServerProcess listener for this OpenCode version")
+  return code
+}
+
+const portable = new Set(["#fff", "#claude-agent-sdk", "#photon-wasm"])
 export async function bundle() {
   const core = join(root, "node_modules", "@opencode", "core")
   const pkg = await Bun.file(join(core, "package.json")).json()
+  let bound = false
+  let listening = false
   mkdirSync(assets, { recursive: true })
   const build = await Bun.build({
-    entrypoints: [join(root, "runtime", "main.ts")],
+    entrypoints: [join(root, "runtime/server.ts")],
     target: "bun",
     format: "esm",
+    // CommonJS modules need the file on the device, never the build machine's path.
+    define: { __filename: "OCM_SCRIPT_PATH", __dirname: "OCM_SCRIPT_DIR" },
+    banner: "const OCM_SCRIPT_PATH = import.meta.path, OCM_SCRIPT_DIR = import.meta.dir;",
+    // npm's optional native compiler lookup must be resolved by the runtime.
+    external: ["node-gyp/bin/node-gyp.js"],
     minify: { whitespace: true, syntax: true, identifiers: false },
     plugins: [
       {
         name: "android-adapters",
         setup(builder) {
+          builder.onLoad(
+            { filter: /[\\/]@opencode[\\/]server[\\/]dist[\\/]process\.js$/ },
+            async ({ path }) => {
+              listening = true
+              return { contents: listener(await Bun.file(path).text()), loader: "js" }
+            },
+          )
+          builder.onResolve({ filter: /^(#pty|#persistent-pty-binary|ocm:pty)$/ }, () => ({
+            path: join(root, "runtime/desktop-pty.ts"),
+          }))
+          builder.onLoad(
+            { filter: /[\\/]@opencode[\\/]core[\\/]dist[\\/]chunks[\\/].+\.js$/ },
+            async ({ path }) => {
+              const source = await Bun.file(path).text()
+              if (!source.includes('from "#persistent-pty-binary"')) return
+              const changed = source.replace(
+                /const daemon = yield\* makeDaemonTransport\d*\(/,
+                "const daemon = yield* mobileTransport(",
+              )
+              if (source === changed) return
+              bound = true
+              return { contents: 'import {mobileTransport} from "ocm:pty";\n' + changed, loader: "js" }
+            },
+          )
           builder.onResolve({ filter: /^#/ }, (args) => {
             if (!portable.has(args.path)) return
             return { path: join(core, pkg.imports[args.path].workerd) }
@@ -30,9 +88,14 @@ export async function bundle() {
     ],
   })
   if (!build.success || build.outputs.length !== 1)
-    throw Error(`SDK bundle: ${build.logs.join("\n")} ${build.outputs.map((x) => x.path)}`)
-  await Bun.write(entry, build.outputs[0])
-  console.log(`OpenCode SDK ${pkg.version}: ${build.outputs[0].size} bytes`)
+    throw Error(`Server bundle: ${build.logs.join("\n")} ${build.outputs.map((x) => x.path)}`)
+  if (!bound || !listening) throw Error("Review server transport for this OpenCode version")
+  const code = await build.outputs[0].text()
+  const paths = code.split(JSON.stringify(root).slice(1, -1)).slice(1)
+  if (paths.length)
+    throw Error(`Server bundle contains build paths: ${paths.map((p) => p.split('"')[0].slice(0, 90))}`)
+  await Bun.write(service, code)
+  console.log(`OpenCode Server ${pkg.version}: ${Bun.file(service).size} bytes`)
 }
 
 if (import.meta.main) await bundle()

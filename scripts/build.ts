@@ -1,7 +1,8 @@
 import { copyFileSync, existsSync, readdirSync, rmSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { android, llvm, native, output, root } from "./native"
-import { bundle } from "./bundle"
+import { android, llvm, root } from "./native"
+import { compile, output } from "./desktop"
+import { bundle, service } from "./bundle"
 import { dex } from "./dex"
 import { apk, dirs, ensure, platform, run, sha, signer, staging, tools, work } from "./tools"
 import { checkSources, verify } from "./check"
@@ -55,39 +56,26 @@ async function runtime() {
     "Rune.txt": "upstream/rune/LICENSE",
     "OpenCode.txt": "upstream/opencode/LICENSE",
     "Desktop.txt": "upstream/opencode/packages/desktop/LICENSE",
-    "Inter.txt": "upstream/rune/themes/opencode/assets/fonts/Inter-LICENSE.txt",
-    "IBM-Plex-Mono.txt": "upstream/rune/themes/opencode/assets/fonts/IBMPlexMono-LICENSE.txt",
+    "ThirdParty.md": "upstream/opencode/packages/desktop/THIRD_PARTY_NOTICES.md",
+    "Inter.txt": "upstream/opencode/packages/desktop/apps/desktop/assets/fonts/Inter-LICENSE.txt",
+    "OpenMono.txt": "upstream/opencode/packages/desktop/apps/desktop/assets/fonts/OpenMono-OFL.txt",
+    "CommitMono.txt": "upstream/opencode/packages/desktop/apps/desktop/assets/fonts/CommitMono-LICENSE.txt",
     "Highlights.md": "upstream/rune/crates/rune-highlights/vendor/LICENSE.md",
+    "Ghostty.txt": "android/licenses/Ghostty.txt",
+    "Effect.txt": "node_modules/effect/LICENSE",
   }
   for (const [name, file] of Object.entries(files)) copyFileSync(file, join(notices, name))
 }
 
-function terminalLicenses() {
-  const packages: { name: string; manifest_path: string }[] = JSON.parse(
-    run([
-      "cargo",
-      `+${versions.rust}`,
-      "metadata",
-      "--format-version=1",
-      "--locked",
-      "--offline",
-      "--filter-platform",
-      "aarch64-linux-android",
-    ]),
-  ).packages
-  for (const name of ["vt100", "vte", "unicode-width", "arrayvec"]) {
-    const pkg = packages.find((p) => p.name === name)
-    if (!pkg) throw Error(`Missing Rust dependency: ${name}`)
-    copyFileSync(
-      join(dirname(pkg.manifest_path), name === "vt100" ? "LICENSE" : "LICENSE-MIT"),
-      join(notices, `${name}.txt`),
-    )
-  }
-}
-
 function pack() {
   const aapt = join(tools, "aapt2")
-  run([aapt, "compile", "--dir", "android/res", "-o", resources])
+  const res = join(work, "desktop-res")
+  dirs(join(res, "drawable-nodpi"))
+  copyFileSync(
+    "upstream/opencode/packages/desktop/apps/desktop/assets/icon-prod/icon.png",
+    join(res, "drawable-nodpi/launcher.png"),
+  )
+  run([aapt, "compile", "--dir", res, "-o", resources])
   run([aapt, "link", "-o", base, "-I", platform, "--manifest", "android/AndroidManifest.xml", resources])
   for (const file of readdirSync(join(work, "dex")))
     copyFileSync(join(work, "dex", file), join(staging, file))
@@ -137,9 +125,9 @@ ensure([platform, signer])
 rmSync(staging, { recursive: true, force: true })
 dirs(libs, notices, dirname(key), dirname(apk))
 await Promise.all([bundle(), runtime()])
+copyFileSync(service, join(staging, "assets/server.mjs"))
 copyFileSync(join(root, "versions.json"), join(staging, "assets", "versions.json"))
-native()
-terminalLicenses()
+compile(true)
 dex()
 pack()
 await verify(candidate, true)

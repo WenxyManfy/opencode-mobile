@@ -1,0 +1,78 @@
+import { join } from "node:path"
+import { copyFileSync, mkdirSync } from "node:fs"
+import { service } from "./bundle"
+
+// Keep the preview out of the workstation's profile. Read the endpoint from a private pipe.
+export async function launch(home: string, port = 0, fixture = false) {
+  mkdirSync(home, { recursive: true })
+  const script = join(home, "server.mjs")
+  copyFileSync(service, script)
+  const env = {
+    SystemRoot: process.env.SystemRoot,
+    PATH: process.env.PATH,
+    COMSPEC: process.env.COMSPEC,
+    TEMP: home,
+    TMP: home,
+    USERPROFILE: home,
+    HOME: home,
+    APPDATA: home,
+    LOCALAPPDATA: home,
+    OCM_HOME: home,
+    OCM_PORT: String(port),
+    XDG_DATA_HOME: join(home, "data"),
+    XDG_CONFIG_HOME: join(home, "config"),
+    XDG_STATE_HOME: join(home, "state"),
+    XDG_CACHE_HOME: join(home, "cache"),
+  }
+  const preload = fixture ? ["--preload", join(import.meta.dir, "../tests/provider.fixture.ts")] : []
+  const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", ...preload, script], {
+    cwd: home,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "inherit",
+  })
+  const timer = setTimeout(() => proc.kill(), 30000)
+  try {
+    const reader = proc.stdout.getReader()
+    const decoder = new TextDecoder()
+    let lines = ""
+    while (true) {
+      const result = await reader.read()
+      if (result.done) throw Error("OpenCode exited before binding to loopback")
+      lines += decoder.decode(result.value, { stream: true })
+      const ready = /^OCM_READY (\d+) ([a-f\d-]{72})\r?\n/m.exec(lines)
+      if (!ready) {
+        lines = lines.slice(-1024)
+        continue
+      }
+      reader.releaseLock()
+      void proc.stdout.pipeTo(new WritableStream()).catch(() => {})
+      return {
+        url: `http://127.0.0.1:${ready[1]}`,
+        password: ready[2],
+        env,
+        close: async () => {
+          const force = setTimeout(() => proc.kill(), 6000)
+          await proc.stdin.end()
+          await proc.exited
+          clearTimeout(force)
+        },
+      }
+    }
+  } catch (err) {
+    proc.kill()
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export function desktopEnv(api: Awaited<ReturnType<typeof launch>>) {
+  return {
+    ...api.env,
+    RUNE_DIRS_ROOT: join(api.env.OCM_HOME, "desktop"),
+    OPENCODE_SERVER_URL: api.url,
+    OPENCODE_SERVER_PASSWORD: api.password,
+  }
+}
