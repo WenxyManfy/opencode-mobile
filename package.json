@@ -1,0 +1,21 @@
+{
+  "name": "opencode-mobile-port",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "native": "bun scripts/native.ts",
+    "check": "bun scripts/check.ts",
+    "update": "bun scripts/update.ts",
+    "test": "bun scripts/test.ts",
+    "preview": "bun scripts/host.ts preview",
+    "typecheck": "bun check --no-script --no-pretty"
+  },
+  "dependencies": {
+    "@opencode/sdk": "2.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "prettier": "3.6.2"
+  }
+}

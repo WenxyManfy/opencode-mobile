@@ -1,0 +1,11 @@
+/.build/
+/.keys/
+/target/
+/releases/
+node_modules/
+*.jks
+*.keystore
+.env*
+*.apk
+*.idsig
+*.log

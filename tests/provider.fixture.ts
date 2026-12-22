@@ -1,0 +1,49 @@
+// Only the desktop test process preloads this file. No network or provider account needed.
+globalThis.fetch = Object.assign(
+  async (input: RequestInfo | URL, init?: RequestInit) => {
+    const r = new Request(input, init)
+    if (
+      r.url !== "https://provider.example/v1/chat/completions" ||
+      r.headers.get("authorization") !== "Bearer local-test-key"
+    ) {
+      throw Error("Unexpected transport")
+    }
+    const body = (await r.json()) as {
+      model: string
+      stream: boolean
+      messages: { role: string; content: unknown }[]
+      tools?: { function: { name: string } }[]
+    }
+    if (body.model !== "test-chat" || !body.stream) throw Error("Unexpected model")
+    const last = body.messages.at(-1)
+    const task = JSON.stringify(last?.content ?? "").match(/save-(allow|deny)/)?.[1]
+    if (task && last?.role === "user") {
+      const name = body.tools?.find((t) => t.function.name === "write")?.function.name
+      if (!name) throw Error("No write tool")
+      const call = {
+        index: 0,
+        id: `call-${task}`,
+        type: "function",
+        function: { name, arguments: JSON.stringify({ path: `${task}.txt`, content: "OpenCode" }) },
+      }
+      const response = {
+        id: `chatcmpl-${task}`,
+        object: "chat.completion.chunk",
+        created: 10,
+        model: body.model,
+        choices: [
+          { index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" },
+        ],
+      }
+      return new Response(`data: ${JSON.stringify(response)}\n\ndata: [DONE]\n\n`, {
+        headers: { "Content-Type": "text/event-stream" },
+      })
+    }
+    const delta = (text: string, finish_reason: string | null) =>
+      `data: ${JSON.stringify({ id: "chatcmpl-local", object: "chat.completion.chunk", created: 10, model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason }] })}\n\n`
+    return new Response(delta("Ответ ", null) + delta("получен", "stop") + "data: [DONE]\n\n", {
+      headers: { "Content-Type": "text/event-stream" },
+    })
+  },
+  { preconnect: fetch.preconnect },
+)

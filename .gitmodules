@@ -1,0 +1,8 @@
+[submodule "upstream/opencode"]
+	path = upstream/opencode
+	url = https://github.com/anomalyco/opencode.git
+	shallow = true
+[submodule "upstream/rune"]
+	path = upstream/rune
+	url = https://github.com/anomalyco/rune.git
+	shallow = true
