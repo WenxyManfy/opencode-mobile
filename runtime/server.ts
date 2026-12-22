@@ -4,6 +4,7 @@ import { Effect } from "effect"
 import { mkdir, realpath } from "node:fs/promises"
 import { join } from "node:path"
 import versions from "../versions.json"
+import { initCredentials } from "./credentials"
 
 const home = process.env.OCM_HOME
 if (!home || (await realpath(home)) !== (await realpath(process.cwd())))
@@ -20,8 +21,10 @@ const closed = new Promise<void>((resolve) => {
     setTimeout(() => process.exit(0), 5000).unref()
     resolve()
   }
-  process.stdin.once("end", close).once("error", close).resume()
+  process.stdin.once("end", close).once("error", close)
 })
+await initCredentials()
+process.stdin.resume()
 const password = crypto.randomUUID() + crypto.randomUUID()
 const port = Number(process.env.OCM_PORT || 0)
 const start = (listen: number) =>

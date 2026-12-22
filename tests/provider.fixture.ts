@@ -1,4 +1,4 @@
-// Only the desktop test process preloads this file. No network or provider account needed.
+// Only test processes preload this file. No network or provider account needed.
 globalThis.fetch = Object.assign(
   async (input: RequestInfo | URL, init?: RequestInit) => {
     const r = new Request(input, init)
@@ -16,24 +16,33 @@ globalThis.fetch = Object.assign(
     }
     if (body.model !== "test-chat" || !body.stream) throw Error("Unexpected model")
     const last = body.messages.at(-1)
-    const task = JSON.stringify(last?.content ?? "").match(/save-(allow|deny)/)?.[1]
+    const task = JSON.stringify(last?.content ?? "").match(/save-(allow|deny|shell|search)/)?.[1]
     if (task && last?.role === "user") {
-      const name = body.tools?.find((t) => t.function.name === "write")?.function.name
-      if (!name) throw Error("No write tool")
-      const call = {
-        index: 0,
-        id: `call-${task}`,
-        type: "function",
-        function: { name, arguments: JSON.stringify({ path: `${task}.txt`, content: "OpenCode" }) },
-      }
+      const tools: [string, object][] =
+        task === "search"
+          ? [
+              ["glob", { pattern: "src/*.txt" }],
+              ["grep", { pattern: "Проект", include: "*.txt" }],
+              ["read", { path: "src/Тест.txt" }],
+            ]
+          : task === "shell"
+            ? [["shell", { command: "echo agent-check > shell.txt" }]]
+            : [["write", { path: `${task}.txt`, content: "OpenCode" }]]
+      const calls = tools.map(([name, args], index) => {
+        if (!body.tools?.some((t) => t.function.name === name)) throw Error(`No ${name} tool`)
+        return {
+          index,
+          id: `call-${task}-${name}`,
+          type: "function",
+          function: { name, arguments: JSON.stringify(args) },
+        }
+      })
       const response = {
         id: `chatcmpl-${task}`,
         object: "chat.completion.chunk",
         created: 10,
         model: body.model,
-        choices: [
-          { index: 0, delta: { role: "assistant", tool_calls: [call] }, finish_reason: "tool_calls" },
-        ],
+        choices: [{ index: 0, delta: { role: "assistant", tool_calls: calls }, finish_reason: "tool_calls" }],
       }
       return new Response(`data: ${JSON.stringify(response)}\n\ndata: [DONE]\n\n`, {
         headers: { "Content-Type": "text/event-stream" },

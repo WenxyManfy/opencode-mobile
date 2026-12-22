@@ -1,0 +1,187 @@
+// Run the exact Bun binary and JS bundle extracted from a verified APK on a disposable emulator.
+// This exercises Android's runtime and shell independently of Activity installation and drawing.
+import assert from "node:assert/strict"
+import { randomBytes } from "node:crypto"
+import { join } from "node:path"
+import { android } from "./native"
+import { sha, work } from "./tools"
+import { emulator } from "./emulator"
+import { readEndpoint } from "./service"
+import {
+  config,
+  connectProvider,
+  events,
+  importCheck,
+  model,
+  permissionChecks,
+  request,
+  searchChecks,
+  terminal,
+  type Endpoint,
+} from "../tests/chat-client"
+import versions from "../versions.json"
+
+const { command, adb, shell, folder } = await emulator()
+
+async function exercise(api: Endpoint & { timeout: number }, directory: string) {
+  const unauthorized = await fetch(`${api.url}/api/session`, { signal: AbortSignal.timeout(api.timeout) })
+  assert.equal(unauthorized.status, 401)
+  await unauthorized.arrayBuffer()
+  const info = (await (await request(api, "info")).json()) as { version: string }
+  assert.equal(info.version, versions.opencode)
+  console.log("Authenticated local OpenCode API ready")
+  const stream = await events(api)
+  let id: string
+  try {
+    console.log("SSE connected")
+    await connectProvider(api, stream)
+    console.log("Connected the local fixture through Desktop's provider API")
+    const session = (await (
+      await request(api, "session", {
+        title: "Проверка Android",
+        location: { directory },
+        model,
+        agent: "build",
+      })
+    ).json()) as { data: { id: string } }
+    id = session.data.id
+    assert.match(id, /^ses_/)
+    const text = "Привет из Android"
+    await (await request(api, `session/${id}/prompt`, { text })).arrayBuffer()
+    await stream.next("session.text.delta")
+    await (await request(api, `experimental/session/${id}/wait`, {})).arrayBuffer()
+    const history = await (await request(api, `session/${id}/message?order=asc`)).text()
+    assert.ok(history.includes(text) && history.indexOf("Ответ получен") > history.indexOf(text))
+    assert.ok(!history.includes("local-test-key"))
+    console.log("Local fixture: Russian prompt, streamed response and message history passed")
+    await stream.next("session.execution.succeeded")
+    await permissionChecks(api, id, stream, (name, expected) => {
+      if (expected === undefined) assert.ok(!shell("ls", "-1", directory).split(/\r?\n/).includes(name))
+      else assert.equal(shell("cat", `${directory}/${name}`), expected)
+    })
+    console.log("Agent tools: allowed write, rejected write and approved shell command passed")
+  } finally {
+    stream.close()
+  }
+  const endpoint = `experimental/session/${id}/terminal`
+  const term = (await (
+    await request(api, endpoint, {
+      args: [],
+      title: "Shell",
+      cwd: directory,
+      env: {},
+      size: { cols: 70, rows: 24 },
+    })
+  ).json()) as { data: { id: string; command: string } }
+  const pty = `experimental/persistent-pty/${term.data.id}`
+  try {
+    assert.equal(term.data.command, "/system/bin/sh")
+    await terminal(api, pty, "TEST_VAR=verified\recho $TEST_VAR-pty\r")
+    assert.ok((await (await request(api, `${endpoint}/read`)).text()).includes("verified-pty"))
+  } finally {
+    await request(api, pty, undefined, "DELETE")
+  }
+  console.log("PTY: authenticated WebSocket, /system/bin/sh, replay and close passed")
+  const location = `location%5Bdirectory%5D=${encodeURIComponent(directory)}`
+  await request(
+    api,
+    `experimental/fs/write?${location}&path=${encodeURIComponent("src/Тест.txt")}`,
+    "Проект на Android",
+  )
+  assert.ok((await (await request(api, `fs/list?${location}&path=src`)).text()).includes("Тест.txt"))
+  await searchChecks(api, id)
+  console.log("Android ripgrep: agent glob, grep and read passed")
+  await importCheck(api, id, directory)
+  console.log("Desktop session export and import payload passed")
+  return id
+}
+
+async function launch<T>(
+  home: string,
+  dataKey: Uint8Array,
+  run: (api: Endpoint & { timeout: number }) => Promise<T>,
+) {
+  const args = [
+    `cd ${home} && exec env HOME=${home} OCM_HOME=${home} TMPDIR=${home}`,
+    ...["config", "data", "cache", "state"].map((name) => `XDG_${name.toUpperCase()}_HOME=${home}/${name}`),
+    "PATH=/system/bin:/system/xbin SHELL=/system/bin/sh OCM_KEY_STDIN=1",
+    `OPENCODE_RIPGREP_PATH=${home}/librg.so`,
+    "./libbun.so --no-env-file --no-install --preload ./provider.fixture.ts ./server.mjs",
+  ]
+  const proc = Bun.spawn([...command, "shell", "-T", args.join(" ")], {
+    stdout: "pipe",
+    stdin: "pipe",
+    stderr: "ignore",
+  })
+  const timeout = 600000 // ARM64 software emulation on x64 can be much slower than a phone.
+  const timer = setTimeout(() => proc.kill(), timeout)
+  try {
+    proc.stdin.write(dataKey)
+    await proc.stdin.flush()
+    const ready = await readEndpoint(proc.stdout)
+    clearTimeout(timer)
+    const local = adb("forward", "tcp:0", `tcp:${ready.port}`)
+    assert.match(local, /^\d+$/)
+    try {
+      return await run({ url: `http://127.0.0.1:${local}`, password: ready.password, timeout })
+    } finally {
+      adb("forward", "--remove", `tcp:${local}`)
+    }
+  } finally {
+    clearTimeout(timer)
+    const force = setTimeout(() => proc.kill(), 30000)
+    try {
+      await proc.stdin.end()
+      await proc.exited
+    } finally {
+      clearTimeout(force)
+      if (proc.exitCode === null) proc.kill()
+    }
+  }
+}
+
+const home = shell("mktemp", "-d", "/data/local/tmp/ocm.XXXXXXXXXX")
+assert.match(home, /^\/data\/local\/tmp\/ocm\.[a-zA-Z0-9]+$/)
+try {
+  const dir = join(work, folder)
+  const file = join(dir, "opencode.json")
+  await Bun.write(file, config)
+  shell("mkdir", `${home}/config`)
+  adb("push", "-Z", file, `${home}/config/`)
+  const bundle = join(dir, "assets/server.mjs")
+  const rg = join(dir, "lib", android.abi, "librg.so")
+  adb(
+    "push",
+    "-Z",
+    join(dir, "lib", android.abi, "libbun.so"),
+    rg,
+    bundle,
+    "tests/provider.fixture.ts",
+    `${home}/`,
+  )
+  shell("chmod", "700", `${home}/libbun.so`, `${home}/librg.so`)
+  const hashes = shell("sha256sum", `${home}/libbun.so`, `${home}/server.mjs`, `${home}/librg.so`).split(
+    /\r?\n/,
+  )
+  assert.deepEqual(
+    hashes.map((line) => line.split(" ")[0]),
+    [android.bunSha256, await sha(bundle), await sha(rg)],
+  )
+  assert.match(shell(`${home}/librg.so`, "--version"), /^ripgrep 16\.0\.0\b/)
+  const key = randomBytes(32)
+  const directory = `${home}/projects/Workspace`
+  const id = await launch(home, key, (api) => exercise(api, directory))
+  await launch(home, key, async (api) => {
+    const credentials = await (await request(api, "credential")).text()
+    assert.ok(credentials.includes("local-test-key"))
+    assert.ok((await (await request(api, `session/${id}/message`)).text()).includes("Ответ получен"))
+    const location = `location%5Bdirectory%5D=${encodeURIComponent(directory)}`
+    assert.equal(
+      await (await request(api, `fs/read/src/${encodeURIComponent("Тест.txt")}?${location}`)).text(),
+      "Проект на Android",
+    )
+    console.log("Restart: encrypted provider entry, SQLite chat and UTF-8 file restored")
+  })
+} finally {
+  shell("rm", "-rf", home)
+}

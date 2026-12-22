@@ -35,11 +35,28 @@ function listener(source: string) {
 }
 
 const portable = new Set(["#fff", "#claude-agent-sdk", "#photon-wasm"])
+
+// Keep the API, active-account selection and refresh flow intact. Protect the SQLite writes
+// for new/updated provider keys and OAuth tokens, and unwrap only when loading a record.
+function credentials(source: string) {
+  const edits = [
+    ["value: decode(row.value)", "value: decode(unseal(row.id, row.integration_id, row.value))"],
+    ["value: credential.value,", "value: seal(credential.id, credential.integrationID, credential.value),"],
+    ["value: updates.value }", "value: seal(id, credential.integrationID, updates.value) }"],
+  ]
+  for (const [before, after] of edits) {
+    if (source.split(before).length !== 2) throw Error("Review OpenCode Credential storage for this version")
+    source = source.replace(before, after)
+  }
+  return `import {seal, unseal} from "ocm:credentials";\n` + source
+}
+
 export async function bundle() {
   const core = join(root, "node_modules", "@opencode", "core")
   const pkg = await Bun.file(join(core, "package.json")).json()
   let bound = false
   let listening = false
+  let storage = false
   mkdirSync(assets, { recursive: true })
   const build = await Bun.build({
     entrypoints: [join(root, "runtime/server.ts")],
@@ -65,10 +82,17 @@ export async function bundle() {
           builder.onResolve({ filter: /^(#pty|#persistent-pty-binary|ocm:pty)$/ }, () => ({
             path: join(root, "runtime/desktop-pty.ts"),
           }))
+          builder.onResolve({ filter: /^ocm:credentials$/ }, () => ({
+            path: join(root, "runtime/credentials.ts"),
+          }))
           builder.onLoad(
             { filter: /[\\/]@opencode[\\/]core[\\/]dist[\\/]chunks[\\/].+\.js$/ },
             async ({ path }) => {
               const source = await Bun.file(path).text()
+              if (source.includes('Effect.fn("Credential.create")')) {
+                storage = true
+                return { contents: credentials(source), loader: "js" }
+              }
               if (!source.includes('from "#persistent-pty-binary"')) return
               const changed = source.replace(
                 /const daemon = yield\* makeDaemonTransport\d*\(/,
@@ -89,7 +113,7 @@ export async function bundle() {
   })
   if (!build.success || build.outputs.length !== 1)
     throw Error(`Server bundle: ${build.logs.join("\n")} ${build.outputs.map((x) => x.path)}`)
-  if (!bound || !listening) throw Error("Review server transport for this OpenCode version")
+  if (!bound || !listening || !storage) throw Error("Review OpenCode server adapters for this version")
   const code = await build.outputs[0].text()
   const paths = code.split(JSON.stringify(root).slice(1, -1)).slice(1)
   if (paths.length)

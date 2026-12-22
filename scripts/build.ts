@@ -4,15 +4,14 @@ import { android, llvm, root } from "./native"
 import { compile, output } from "./desktop"
 import { bundle, service } from "./bundle"
 import { dex } from "./dex"
+import { ripgrep } from "./ripgrep"
 import { apk, dirs, ensure, platform, run, sha, signer, staging, tools, work } from "./tools"
-import { checkSources, verify } from "./check"
+import { checkSources, signingCertificate, verify } from "./check"
 import versions from "../versions.json"
 
-const key = join(
-  dirname(run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"])),
-  ".keys",
-  "preview.jks",
-)
+const shared = dirname(run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]))
+const key = join(shared, ".keys", "preview.jks")
+const previous = join(shared, "releases", `OpenCode-${android.abi}-preview.apk`)
 const libs = join(staging, "lib", android.abi)
 const notices = join(staging, "assets", "licenses")
 const base = join(work, "base.apk")
@@ -45,6 +44,7 @@ async function runtime() {
   if ((await sha(binary)) !== android.bunSha256) throw Error("Unexpected Android Bun; check OCM_BUN_ANDROID")
   // PackageManager installs ELF executables from lib/<abi>/lib*.so to nativeLibraryDir.
   copyFileSync(binary, join(libs, "libbun.so"))
+  copyFileSync(await ripgrep(), join(libs, "librg.so"))
   const license = join(work, "bun-LICENSE.md")
   await getVerified(
     license,
@@ -62,6 +62,7 @@ async function runtime() {
     "CommitMono.txt": "upstream/opencode/packages/desktop/apps/desktop/assets/fonts/CommitMono-LICENSE.txt",
     "Highlights.md": "upstream/rune/crates/rune-highlights/vendor/LICENSE.md",
     "Ghostty.txt": "android/licenses/Ghostty.txt",
+    "ripgrep.txt": "android/licenses/ripgrep.txt",
     "Effect.txt": "node_modules/effect/LICENSE",
   }
   for (const [name, file] of Object.entries(files)) copyFileSync(file, join(notices, name))
@@ -122,6 +123,8 @@ function pack() {
 
 checkSources()
 ensure([platform, signer])
+if (existsSync(previous) && !existsSync(key))
+  throw Error("Restore .keys/preview.jks before building an update for the existing APK")
 rmSync(staging, { recursive: true, force: true })
 dirs(libs, notices, dirname(key), dirname(apk))
 await Promise.all([bundle(), runtime()])
@@ -130,7 +133,11 @@ copyFileSync(join(root, "versions.json"), join(staging, "assets", "versions.json
 compile(true)
 dex()
 pack()
-await verify(candidate, true)
+const certificate = await verify(candidate, true)
+for (const prior of new Set([previous, apk])) {
+  if (existsSync(prior) && signingCertificate(prior) !== certificate)
+    throw Error("Signing certificate changed. Existing APK retained; restore .keys/preview.jks")
+}
 copyFileSync(candidate, apk)
 await Bun.write(`${apk}.sha256`, `${await sha(apk)}  ${apk.split(/[\\/]/).at(-1)}\n`)
 console.log(`Verified preview: ${apk} (${(Bun.file(apk).size / 1048576).toFixed(1)} MiB)`)

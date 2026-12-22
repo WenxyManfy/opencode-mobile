@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import { launch } from "./service"
 import { scratch } from "./tools"
 import versions from "../versions.json"
+import { terminal } from "../tests/chat-client"
 
 const home = mkdtempSync(join(scratch, "ocm-desktop-"))
 const directory = join(home, "projects", "Workspace")
@@ -53,49 +54,13 @@ try {
     const term = await request(endpoint, { ...input, size: { cols: 70, rows: 24 } })
     const pty = `experimental/persistent-pty/${term.data.id}`
     assert.ok((await request(endpoint)).data.some((t) => t.id === term.data.id))
-    const response = await fetch(`${api.url}/api/${pty}/connect-token`, {
-      method: "POST",
-      headers: { ...headers, "x-opencode-ticket": "1" },
-      body: "{}",
-    })
-    assert.ok(response.ok)
-    const {
-      data: { ticket },
-    } = (await response.json()) as { data: { ticket: string } }
-    const socket = new WebSocket(
-      `${api.url.replace("http:", "ws:")}/api/${pty}/connect?ticket=${encodeURIComponent(ticket)}&cursor=0&attachment_id=preview&input_protocol=1&takeover=true`,
+    await terminal(
+      api,
+      pty,
+      process.platform === "win32"
+        ? "echo desktop-api>pty.txt\rset TEST_VAR=verified\recho %TEST_VAR%-pty\r"
+        : "echo desktop-api >pty.txt\rTEST_VAR=verified\recho $TEST_VAR-pty\r",
     )
-    socket.binaryType = "arraybuffer"
-    const done = Promise.withResolvers<void>()
-    const timeout = setTimeout(() => done.reject(Error("Terminal timed out")), 10000)
-    let seen = ""
-    socket.onerror = (e) =>
-      done.reject(
-        Error(
-          `WebSocket error: ${e instanceof ErrorEvent ? e.message.replaceAll(ticket, "[redacted]") : e.type}`,
-        ),
-      )
-    socket.onclose = (e) => done.reject(Error(`Socket closed ${e.code}`))
-    socket.onmessage = (e) => {
-      if (typeof e.data === "string") {
-        if (JSON.parse(e.data).type === "replay_complete") {
-          const cmd =
-            process.platform === "win32"
-              ? "echo desktop-api>pty.txt\rset TEST_VAR=verified\recho %TEST_VAR%-pty\r"
-              : "echo desktop-api >pty.txt\rTEST_VAR=verified\recho $TEST_VAR-pty\r"
-          socket.send(Buffer.concat([Buffer.from([1, 0, 70, 0, 24]), Buffer.from(cmd)]))
-        }
-      } else {
-        seen += new TextDecoder().decode(e.data)
-        if (seen.includes("verified-pty")) done.resolve()
-      }
-    }
-    try {
-      await done.promise
-    } finally {
-      clearTimeout(timeout)
-      socket.close()
-    }
     assert.equal((await Bun.file(join(directory, "pty.txt")).text()).trim(), "desktop-api")
     assert.ok(JSON.stringify(await request(pty + "/snapshot")).includes("verified-pty"))
     assert.ok(JSON.stringify(await request(endpoint + "/read")).includes("verified-pty"))

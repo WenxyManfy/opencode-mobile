@@ -1,80 +1,36 @@
 import { expect, test } from "bun:test"
+import { Database } from "bun:sqlite"
+import { randomBytes } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { desktopEnv, launch } from "../scripts/service"
 import { scratch, work } from "../scripts/tools"
 import { client } from "../scripts/desktop"
-
-type Service = Awaited<ReturnType<typeof launch>>
-const auth = (api: Service) => ({ authorization: `Basic ${btoa(`opencode:${api.password}`)}` })
-async function request(api: Service, path: string, body?: object | string) {
-  const bytes = typeof body === "string"
-  const res = await fetch(`${api.url}/api/${path}`, {
-    headers: { ...auth(api), "content-type": bytes ? "application/octet-stream" : "application/json" },
-    method: body === undefined ? "GET" : "POST",
-    body: bytes ? body : JSON.stringify(body),
-    signal: AbortSignal.timeout(18000),
-  })
-  if (!res.ok) throw Error(`${path}: ${res.status} ${(await res.text()).slice(0, 200)}`)
-  return res
-}
-async function events(api: Service) {
-  const stop = new AbortController()
-  const res = await fetch(`${api.url}/api/event`, {
-    headers: auth(api),
-    signal: AbortSignal.any([stop.signal, AbortSignal.timeout(30000)]),
-  })
-  if (!res.ok || !res.body) throw Error(`event stream ${res.status}`)
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buffered = ""
-  async function next(type: string) {
-    while (true) {
-      const end = buffered.indexOf("\n\n")
-      if (end < 0) {
-        const chunk = await reader.read()
-        if (chunk.done) throw Error(`Event stream closed before ${type}`)
-        buffered += decoder.decode(chunk.value, { stream: true })
-        continue
-      }
-      const frame = buffered.slice(0, end)
-      buffered = buffered.slice(end + 2)
-      if (!frame.startsWith("data: ")) continue
-      const event = JSON.parse(frame.slice(6))
-      if (event.type === type) return event.data as { id: string; delta: string }
-      if (event.type === "session.execution.failed")
-        throw Error(`Session execution failed before ${type}: ${event.data.error?.name ?? "unknown"}`)
-    }
-  }
-  await next("server.connected")
-  return { next, close: () => stop.abort() }
-}
+import {
+  auth,
+  config,
+  connectProvider,
+  events,
+  importCheck,
+  model,
+  permissionChecks,
+  request,
+  searchChecks,
+} from "./chat-client"
 
 test("bundled server: live chat, SSE, permissions, files, restart and Desktop", async () => {
   const home = mkdtempSync(join(scratch, "ocm-chat-"))
   const directory = join(home, "projects/Workspace")
-  const model = { providerID: "mobile", id: "test-chat" }
   const location = `location%5Bdirectory%5D=${encodeURIComponent(directory)}`
-  await Bun.write(
-    join(home, "config/opencode.json"),
-    JSON.stringify({
-      model: "mobile/test-chat",
-      providers: {
-        mobile: {
-          name: "Local test",
-          package: "@opencode/ai/providers/openai-compatible",
-          settings: { baseURL: "https://provider.example/v1", apiKey: "local-test-key" },
-          models: { "test-chat": { name: "Test chat" } },
-        },
-      },
-    }),
-  )
+  await Bun.write(join(home, "config/opencode.json"), config)
   try {
-    const api = await launch(home, 0, true)
+    const key = randomBytes(32)
+    const api = await launch(home, 0, true, key)
     let id: string
     try {
       const stream = await events(api)
       try {
+        await connectProvider(api, stream)
         const session = (await (
           await request(api, "session", {
             title: "Проверка чата",
@@ -97,36 +53,48 @@ test("bundled server: live chat, SSE, permissions, files, restart and Desktop", 
         expect(log).toContain("Привет")
         expect(log).toContain("Ответ получен")
         expect(log).not.toContain("local-test-key")
-        for (const task of ["allow", "deny"]) {
-          const file = join(directory, task + ".txt")
-          await prompt(`save-${task}`)
-          await stream.next("permission.asked")
-          const list = (await (await request(api, `session/${id}/permission`)).json()) as {
-            data: { id: string }[]
+        await stream.next("session.execution.succeeded")
+        await permissionChecks(api, id, stream, (name, expected) => {
+          const file = join(directory, name)
+          if (expected === undefined) expect(existsSync(file)).toBe(false)
+          else {
+            const bytes = readFileSync(file)
+            // Windows PowerShell redirects output as UTF-16LE; pwsh and sh default to UTF-8.
+            const text = new TextDecoder(bytes[0] === 255 && bytes[1] === 254 ? "utf-16le" : "utf-8").decode(
+              bytes,
+            )
+            expect(text.trimEnd()).toBe(expected)
           }
-          expect(existsSync(file)).toBe(false)
-          await request(api, `session/${id}/permission/${list.data[0].id}/reply`, {
-            decision: task === "allow" ? "once" : "reject",
-          })
-          await idle()
-          if (task === "allow") expect(readFileSync(file, "utf8")).toBe("OpenCode")
-          else expect(existsSync(file)).toBe(false)
-        }
+        })
         await request(
           api,
           `experimental/fs/write?${location}&path=${encodeURIComponent("src/Тест.txt")}`,
           "Проект на Android",
         )
         expect(await (await request(api, `fs/list?${location}&path=src`)).text()).toContain("Тест.txt")
+        if (Bun.which("rg")) await searchChecks(api, id)
+        await importCheck(api, id, directory)
       } finally {
         stream.close()
       }
     } finally {
       await api.close()
     }
-    const restarted = await launch(home, Number(new URL(api.url).port), true)
+    const db = new Database(join(home, "sessions.sqlite"), { readonly: true })
+    try {
+      const encrypted = db
+        .query<{ value: string }, []>("SELECT value FROM credential WHERE integration_id='mobile'")
+        .get()
+      expect(JSON.parse(encrypted!.value).ocm1).toBeString()
+      expect(encrypted!.value).not.toContain("local-test-key")
+    } finally {
+      db.close()
+    }
+    const restarted = await launch(home, Number(new URL(api.url).port), true, key)
     try {
       expect((await fetch(restarted.url + "/api/session", { headers: auth(api) })).status).toBe(401)
+      const credentials = await (await request(restarted, "credential")).text()
+      expect(credentials.includes("local-test-key")).toBe(true)
       expect(await (await request(restarted, `session/${id}/message`)).text()).toContain("Ответ получен")
       expect(
         await (await request(restarted, `fs/read/src/${encodeURIComponent("Тест.txt")}?${location}`)).text(),

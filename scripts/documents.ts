@@ -1,0 +1,156 @@
+// Rune's Android document picker returns content streams. Path-only dialogs are unsupported there.
+// Keep the Desktop menus, jobs and success/error handling. Only adapt the platform I/O boundaries.
+type Adapt = (path: string, change: (source: string) => string) => void
+
+export function documents(adapt: Adapt) {
+  // Use the built-in OpenCode directory browser for the local server too.
+  adapt("features/projects/src/remote_picker/mod.rs", (src) =>
+    src.replace(
+      'let local = !cfg!(target_arch = "wasm32")',
+      'let local = !cfg!(any(target_arch = "wasm32", target_os = "android"))',
+    ),
+  )
+
+  adapt("features/projects/src/host.rs", (src) =>
+    src.replace(
+      "pub type FileDialogDone =",
+      `#[cfg(target_os = "android")]
+pub type FileDialogDone = Box<dyn FnOnce(&mut dyn ProjectsHost, Result<Option<serde_json::Value>, String>, &mut Tx) + Send>;
+#[cfg(not(target_os = "android"))]
+pub type FileDialogDone =`,
+    ),
+  )
+  adapt("apps/desktop/src/workspace/projects.rs", (src) =>
+    src.replace(
+      "    tx.open_file(options, move |s: &mut App, result, tx| {",
+      `    #[cfg(target_os = "android")]
+    tx.pick_file(options, move |s: &mut App, result, tx| {
+        use std::io::Read;
+        let handle = match result {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return on_done(s, Ok(None), tx),
+            Err(e) => return on_done(s, Err(e.to_string()), tx),
+        };
+        let deliver = s.deliverer();
+        crate::plugin_host::tasks::run_foreground(move || {
+            const LIMIT: u64 = 32 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            let parsed = handle.reader().and_then(|r| r.take(LIMIT + 1).read_to_end(&mut bytes))
+                .map_err(|e| e.to_string()).and_then(|n| {
+                    if n as u64 > LIMIT { return Err("JSON > 32 MiB".to_owned()); }
+                    serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string())
+                });
+            deliver(Box::new(move |s: &mut App, tx: &mut Tx| on_done(s, parsed, tx)));
+        });
+    });
+    #[cfg(not(target_os = "android"))]
+$&`,
+    ),
+  )
+  adapt("features/projects/src/import.rs", (src) =>
+    src
+      .replace(
+        "use std::path::{Path, PathBuf};",
+        `#[cfg(not(target_os = "android"))]
+use std::path::PathBuf as ImportFile;
+#[cfg(target_os = "android")]
+type ImportFile = serde_json::Value;`,
+      )
+      .replace("file: Option<PathBuf>", "file: Option<ImportFile>")
+      .replace("file: PathBuf", "file: ImportFile")
+      .replace("target, &file, token", "target, file, token")
+      .replace("path: &Path,", "path: ImportFile,")
+      .replace(
+        "    let parsed = std::fs::read_to_string(path)",
+        `    #[cfg(target_os = "android")]
+    let parsed: Result<Value, String> = Ok(path);
+    #[cfg(not(target_os = "android"))]
+$&`,
+      ),
+  )
+
+  adapt("features/session-menu/src/host.rs", (src) =>
+    src.replace(
+      "pub type SaveFileDone =",
+      `#[cfg(target_os = "android")]
+pub type SaveFileDone = Box<dyn FnOnce(&mut dyn SessionMenuHost, Result<Option<rune::FileHandle>, String>, &mut Tx) + Send>;
+#[cfg(not(target_os = "android"))]
+pub type SaveFileDone =`,
+    ),
+  )
+  adapt("apps/desktop/src/session/menu.rs", (src) =>
+    src.replace(
+      `#[cfg(not(target_arch = "wasm32"))]
+        tx.save_file(options,`,
+      `#[cfg(target_os = "android")]
+        tx.pick_save_file(options, move |s: &mut App, answer, tx| {
+            on_done(s, answer.map_err(|e| e.0), tx);
+        });
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        tx.save_file(options,`,
+    ),
+  )
+  adapt("features/session-menu/src/export.rs", (src) =>
+    src
+      .replace(
+        "let saved_name = path",
+        `#[cfg(target_os = "android")]
+                let saved_name = if path.name().is_empty() { name } else { path.name().to_owned() };
+                #[cfg(not(target_os = "android"))]
+                let saved_name = path`,
+      )
+      .replace(
+        "let result = std::fs::write(&path, text);",
+        `#[cfg(target_os = "android")]
+                    let result = path.write_bytes(text.as_bytes());
+                    #[cfg(not(target_os = "android"))]
+                    let result = std::fs::write(&path, text);`,
+      )
+      .replace(
+        'Err(e) => failed(h, &job, format!("{}: {e}", path.display())),',
+        `#[cfg(target_os = "android")]
+                        Err(e) => failed(h, &job, format!("{saved_name}: {e}")),
+                        #[cfg(not(target_os = "android"))]
+                        $&`,
+      ),
+  )
+
+  // Tool results, attachments and images share the same stream writer and error reporter.
+  adapt(
+    "crates/session-view/src/host.rs",
+    (src) =>
+      src.replace(
+        "            tx.save_file(options, move |s: &mut Self, answer, _| match answer {",
+        `            #[cfg(target_os = "android")]
+            crate::host::save_document::<Self>(options, raw, tx);
+            #[cfg(not(target_os = "android"))]
+$&`,
+      ) +
+      `
+#[cfg(target_os = "android")]
+pub(crate) fn save_document<S: TimelineHost>(options: rune::FileDialogOptions, bytes: impl AsRef<[u8]> + Send + 'static, tx: &mut Tx) {
+    tx.pick_save_file(options, move |s: &mut S, answer, _| match answer {
+        Ok(Some(file)) => {
+            let report = s.output_save_reporter();
+            if let Err(e) = rune::task::spawn("save-document", move || {
+                if let Err(e) = file.write_bytes(bytes.as_ref()) { report(e.to_string()); }
+            }) { s.output_save_failed(e.to_string()); }
+        }
+        Err(e) => s.output_save_failed(e.to_string()),
+        Ok(None) => {}
+    });
+}
+`,
+  )
+  for (const path of ["timeline/attachments.rs", "images/menu.rs"]) {
+    adapt("crates/session-view/src/" + path, (src) =>
+      src.replace(
+        "tx.save_file(options, move |_: &mut S, answer, _| {",
+        `#[cfg(target_os = "android")]
+        crate::host::save_document::<S>(options, bytes, tx);
+        #[cfg(not(target_os = "android"))]
+        $&`,
+      ),
+    )
+  }
+}

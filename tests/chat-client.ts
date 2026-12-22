@@ -1,0 +1,189 @@
+// Test-only transport and local provider, shared by the PC and Android service checks.
+export const model = { providerID: "mobile", id: "test-chat" }
+export const config = JSON.stringify({
+  model: "mobile/test-chat",
+  providers: {
+    mobile: {
+      name: "Local test",
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: { baseURL: "https://provider.example/v1" },
+      models: { "test-chat": { name: "Test chat" } },
+    },
+  },
+})
+
+export type Endpoint = { url: string; password: string; timeout?: number }
+export const auth = (api: Endpoint) => ({ authorization: `Basic ${btoa(`opencode:${api.password}`)}` })
+export async function request(api: Endpoint, path: string, body?: object | string, method?: string) {
+  const bytes = typeof body === "string"
+  const res = await fetch(`${api.url}/api/${path}`, {
+    headers: { ...auth(api), "content-type": bytes ? "application/octet-stream" : "application/json" },
+    method: method ?? (body === undefined ? "GET" : "POST"),
+    body: bytes ? body : JSON.stringify(body),
+    signal: AbortSignal.timeout(api.timeout ?? 18000),
+  })
+  if (!res.ok) throw Error(`${path}: ${res.status} ${(await res.text()).slice(0, 200)}`)
+  return res
+}
+
+export async function events(api: Endpoint) {
+  const stop = new AbortController()
+  const res = await fetch(`${api.url}/api/event`, {
+    headers: auth(api),
+    signal: AbortSignal.any([stop.signal, AbortSignal.timeout(api.timeout ?? 30000)]),
+  })
+  if (!res.ok || !res.body) throw Error(`event stream ${res.status}`)
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffered = ""
+  async function next(type: string) {
+    while (true) {
+      const end = buffered.indexOf("\n\n")
+      if (end < 0) {
+        const chunk = await reader.read()
+        if (chunk.done) throw Error(`Event stream closed before ${type}`)
+        buffered += decoder.decode(chunk.value, { stream: true })
+        continue
+      }
+      const frame = buffered.slice(0, end)
+      buffered = buffered.slice(end + 2)
+      if (!frame.startsWith("data: ")) continue
+      const event = JSON.parse(frame.slice(6))
+      if (event.type === type) return event.data as { id: string; delta: string }
+      if (type === "permission.asked" && event.type === "session.execution.succeeded")
+        throw Error("Model finished without asking for permission")
+      if (event.type === "session.execution.failed")
+        throw Error(`Session execution failed before ${type}: ${event.data.error?.name ?? "unknown"}`)
+    }
+  }
+  try {
+    await next("server.connected")
+    return { next, close: () => stop.abort() }
+  } catch (error) {
+    stop.abort()
+    throw error
+  }
+}
+
+export async function permissionChecks(
+  api: Endpoint,
+  id: string,
+  stream: Awaited<ReturnType<typeof events>>,
+  inspect: (name: string, content?: string) => void,
+) {
+  for (const task of ["allow", "deny", "shell"]) {
+    const file = task + ".txt"
+    await (await request(api, `session/${id}/prompt`, { text: `save-${task}` })).arrayBuffer()
+    await stream.next("permission.asked")
+    const list = (await (await request(api, `session/${id}/permission`)).json()) as { data: { id: string }[] }
+    if (list.data.length !== 1) throw Error(`Unexpected permission count: ${list.data.length}`)
+    inspect(file)
+    const decision = task === "deny" ? "reject" : "once"
+    await request(api, `session/${id}/permission/${list.data[0].id}/reply`, { decision })
+    await (await request(api, `experimental/session/${id}/wait`, {})).arrayBuffer()
+    inspect(file, task === "deny" ? undefined : task === "shell" ? "agent-check" : "OpenCode")
+    await stream.next(task === "deny" ? "session.execution.interrupted" : "session.execution.succeeded")
+  }
+}
+
+// Exercise the same connect/key route as Desktop. Plugins populate the catalogue asynchronously.
+export async function connectProvider(api: Endpoint, stream: Awaited<ReturnType<typeof events>>) {
+  const integrations = async () => {
+    const list = (await (await request(api, "integration")).json()) as {
+      data: { id: string; methods: { type: string }[] }[]
+    }
+    return list.data.some((i) => i.id === model.providerID && i.methods.some((m) => m.type === "key"))
+  }
+  while (!(await integrations())) await stream.next("integration.updated")
+  await (
+    await request(api, `integration/${model.providerID}/connect/key`, { key: "local-test-key" })
+  ).arrayBuffer()
+}
+
+export async function searchChecks(api: Endpoint, id: string) {
+  await (await request(api, `session/${id}/prompt`, { text: "save-search" })).arrayBuffer()
+  await (await request(api, `experimental/session/${id}/wait`, {})).arrayBuffer()
+  const history = (await (await request(api, `session/${id}/message`)).json()) as {
+    data: { content?: { type: string; name: string; state: { status: string; content?: unknown } }[] }[]
+  }
+  const items = history.data.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+  for (const [name, expected] of [
+    ["glob", "Тест.txt"],
+    ["grep", "Проект на Android"],
+    ["read", "Проект на Android"],
+  ]) {
+    const result = items.find((item) => item.type === "tool" && item.name === name)
+    if (
+      result?.state.status !== "completed" ||
+      !JSON.stringify(result.state.content ?? "").includes(expected)
+    )
+      throw Error(`Unexpected ${name} result: ${JSON.stringify(result?.state)?.slice(0, 270)}`)
+  }
+}
+
+export async function importCheck(api: Endpoint, id: string, directory: string) {
+  const info = (await (await request(api, `session/${id}`)).json()) as { data: object }
+  const messages = (await (await request(api, `session/${id}/message?order=asc`)).json()) as {
+    data: { id: string }[]
+  }
+  // An import keeps the exported IDs. Give the copy fresh IDs in this same database.
+  const fresh = (old: string) =>
+    old.slice(0, 4) +
+    crypto
+      .randomUUID()
+      .replaceAll("-", "")
+      .slice(0, old.length - 4)
+  const copy = fresh(id)
+  const saved = {
+    info: { ...info.data, id: copy },
+    messages: messages.data.map((m) => ({ ...m, id: fresh(m.id) })),
+  }
+  const imported = (await (
+    await request(api, "experimental/session/import", { ...saved, location: { directory } })
+  ).json()) as { data: { id: string } }
+  if (imported.data.id !== copy) throw Error("Missing imported session")
+  const result = await (await request(api, `session/${imported.data.id}/message`)).text()
+  if (!result.includes("Ответ получен")) throw Error("Missing imported history")
+}
+
+export async function terminal(api: Endpoint, pty: string, commands: string) {
+  const response = await fetch(`${api.url}/api/${pty}/connect-token`, {
+    method: "POST",
+    headers: { ...auth(api), "content-type": "application/json", "x-opencode-ticket": "1" },
+    body: "{}",
+    signal: AbortSignal.timeout(api.timeout ?? 10000),
+  })
+  if (!response.ok) throw Error(`Terminal ticket: ${response.status}`)
+  const {
+    data: { ticket },
+  } = (await response.json()) as { data: { ticket: string } }
+  const socket = new WebSocket(
+    `${api.url.replace("http:", "ws:")}/api/${pty}/connect?ticket=${encodeURIComponent(ticket)}&cursor=0&attachment_id=preview&input_protocol=1&takeover=true`,
+  )
+  socket.binaryType = "arraybuffer"
+  const done = Promise.withResolvers<void>()
+  const timeout = setTimeout(() => done.reject(Error("Terminal timed out")), api.timeout ?? 10000)
+  let seen = ""
+  socket.onerror = (e) =>
+    done.reject(
+      Error(
+        `WebSocket error: ${e instanceof ErrorEvent ? e.message.replaceAll(ticket, "[redacted]") : e.type}`,
+      ),
+    )
+  socket.onclose = (e) => done.reject(Error(`Socket closed ${e.code}`))
+  socket.onmessage = (e) => {
+    if (typeof e.data === "string") {
+      if (JSON.parse(e.data).type === "replay_complete")
+        socket.send(Buffer.concat([Buffer.from([1, 0, 70, 0, 24]), Buffer.from(commands)]))
+    } else {
+      seen += new TextDecoder().decode(e.data)
+      if (seen.includes("verified-pty")) done.resolve()
+    }
+  }
+  try {
+    await done.promise
+  } finally {
+    clearTimeout(timeout)
+    socket.close()
+  }
+}

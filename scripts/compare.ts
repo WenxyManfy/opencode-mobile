@@ -36,6 +36,21 @@ const cases: [string, string, string, string, ...string[]][] = [
   ["details", "session", "390x844", "dark", "narrow-view-more", "narrow-more-details:main"],
   ["model", "session", "390x844", "dark", "model"],
   ["agent", "session", "390x844", "light", "agent"],
+  ["connect", "connect-list-grouped", "390x844", "dark"],
+  ["connect-models", "connect-models", "390x844", "light"],
+  ["connect-key", "connect-console-key", "390x844", "dark"],
+  ["permission", "permission", "390x844", "light"],
+  ["shell", "shell-fold", "390x844", "dark"],
+  ["queue", "queue-question", "390x844", "dark"],
+  ["reply-image", "reply-image", "390x844", "light"],
+  ["table", "scroll-wide-table", "390x844", "dark"],
+  ["plugin", "plugin-dialog", "390x844", "dark"],
+  ["mcp", "mcp-sign-in-long", "390x844", "light"],
+  ["remote", "remote-folders", "390x844", "dark"],
+  ["link", "deep-link-confirm-prompt", "390x844", "light"],
+  ["disconnected", "no-server", "390x844", "light"],
+  ["worktree", "worktree-draft", "1100x760", "light"],
+  ["browser", "browser-note-cards", "1280x800", "dark"],
 ]
 const differences = []
 const captures = []
@@ -107,4 +122,6 @@ await gallery()
 console.log(
   `Desktop ${versions.opencode}, Windows: ${cases.length - differences.length}/${cases.length} identical`,
 )
+if (new Set(captures.map((capture) => capture.reference)).size !== cases.length)
+  throw Error("Reference screenshots repeated; verify the selected scenes and input scripts")
 if (differences.length) process.exitCode = 1

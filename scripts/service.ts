@@ -2,8 +2,28 @@ import { join } from "node:path"
 import { copyFileSync, mkdirSync } from "node:fs"
 import { service } from "./bundle"
 
+// The same startup handshake is used by the Windows preview and the ARM64 emulator smoke run.
+export async function readEndpoint(stdout: ReadableStream<Uint8Array>) {
+  const reader = stdout.getReader()
+  const decoder = new TextDecoder()
+  let lines = ""
+  while (true) {
+    const result = await reader.read()
+    if (result.done) throw Error("OpenCode exited before binding to loopback")
+    lines += decoder.decode(result.value, { stream: true })
+    const ready = /^OCM_READY (\d+) ([a-f\d-]{72})\r?\n/m.exec(lines)
+    if (!ready) {
+      lines = lines.slice(-1024)
+      continue
+    }
+    reader.releaseLock()
+    void stdout.pipeTo(new WritableStream()).catch(() => {})
+    return { port: ready[1], password: ready[2] }
+  }
+}
+
 // Keep the preview out of the workstation's profile. Read the endpoint from a private pipe.
-export async function launch(home: string, port = 0, fixture = false) {
+export async function launch(home: string, port = 0, fixture = false, dataKey?: Uint8Array) {
   mkdirSync(home, { recursive: true })
   const script = join(home, "server.mjs")
   copyFileSync(service, script)
@@ -18,6 +38,7 @@ export async function launch(home: string, port = 0, fixture = false) {
     APPDATA: home,
     LOCALAPPDATA: home,
     OCM_HOME: home,
+    OCM_KEY_STDIN: dataKey ? "1" : undefined,
     OCM_PORT: String(port),
     XDG_DATA_HOME: join(home, "data"),
     XDG_CONFIG_HOME: join(home, "config"),
@@ -34,31 +55,21 @@ export async function launch(home: string, port = 0, fixture = false) {
   })
   const timer = setTimeout(() => proc.kill(), 30000)
   try {
-    const reader = proc.stdout.getReader()
-    const decoder = new TextDecoder()
-    let lines = ""
-    while (true) {
-      const result = await reader.read()
-      if (result.done) throw Error("OpenCode exited before binding to loopback")
-      lines += decoder.decode(result.value, { stream: true })
-      const ready = /^OCM_READY (\d+) ([a-f\d-]{72})\r?\n/m.exec(lines)
-      if (!ready) {
-        lines = lines.slice(-1024)
-        continue
-      }
-      reader.releaseLock()
-      void proc.stdout.pipeTo(new WritableStream()).catch(() => {})
-      return {
-        url: `http://127.0.0.1:${ready[1]}`,
-        password: ready[2],
-        env,
-        close: async () => {
-          const force = setTimeout(() => proc.kill(), 6000)
-          await proc.stdin.end()
-          await proc.exited
-          clearTimeout(force)
-        },
-      }
+    if (dataKey) {
+      proc.stdin.write(dataKey)
+      await proc.stdin.flush()
+    }
+    const ready = await readEndpoint(proc.stdout)
+    return {
+      url: `http://127.0.0.1:${ready.port}`,
+      password: ready.password,
+      env,
+      close: async () => {
+        const force = setTimeout(() => proc.kill(), 6000)
+        await proc.stdin.end()
+        await proc.exited
+        clearTimeout(force)
+      },
     }
   } catch (err) {
     proc.kill()

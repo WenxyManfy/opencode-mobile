@@ -5,12 +5,14 @@ import android.app.AlertDialog
 import android.app.AppComponentFactory
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.system.Os
 import android.util.Log
 import dev.rune.RuneActivity
+import dev.rune.RuneSplash
 import java.io.File
 import kotlin.concurrent.thread
 
@@ -33,7 +35,8 @@ private object Core {
             }
             Os.rename(tmp.absolutePath, js.absolutePath)
         } finally { tmp.delete() }
-        val builder = ProcessBuilder(File(ctx.applicationInfo.nativeLibraryDir, "libbun.so").absolutePath,
+        val libraries = ctx.applicationInfo.nativeLibraryDir
+        val builder = ProcessBuilder(File(libraries, "libbun.so").absolutePath,
             "--no-env-file", "--no-install", js.absolutePath).directory(home)
         val dirs = mapOf("HOME" to home.absolutePath, "XDG_DATA_HOME" to File(home,"data").absolutePath,
             "XDG_CONFIG_HOME" to File(home,"config").absolutePath,"XDG_CACHE_HOME" to File(home,"cache").absolutePath,
@@ -46,13 +49,28 @@ private object Core {
             remove("OPENCODE_SERVER_URL")
             putAll(dirs)
             put("OCM_HOME",home.absolutePath)
+            put("OPENCODE_RIPGREP_PATH", File(libraries, "librg.so").absolutePath)
+            put("OCM_KEY_STDIN", "1")
             put("OCM_PORT",ctx.getSharedPreferences("service",0).getInt("port",0).toString())
         }
         builder.redirectError(File("/dev/null"))
-        val proc = builder.start()
+        val key = ProviderKey.load(ctx)
+        val proc = try {
+            builder.start().also { child ->
+                try {
+                    child.outputStream.write(key)
+                    child.outputStream.flush()
+                } catch (e: Exception) {
+                    child.destroyForcibly()
+                    throw e
+                }
+            }
+        } finally { key.fill(0) }
         val handler = Handler(Looper.getMainLooper())
         val timeout = Runnable { proc.destroyForcibly() }
-        handler.postDelayed(timeout, 90000L)
+        // Cross-architecture software emulation can take minutes to execute even a cold JS import.
+        val emulated = Build.HARDWARE == "ranchu" || Build.HARDWARE == "goldfish"
+        handler.postDelayed(timeout, if (emulated) 1_200_000L else 90_000L)
         try {
             val output = proc.inputStream.bufferedReader()
             val ready = Regex("OCM_READY ([0-9]{1,5}) ([a-f0-9-]{72})")
@@ -63,6 +81,7 @@ private object Core {
             Os.setenv("OPENCODE_SERVER_URL", "http://127.0.0.1:$port", true)
             Os.setenv("OPENCODE_SERVER_PASSWORD", match.groupValues[2], true)
             child = proc
+            Log.i("OpenCode", "Local service ready")
             thread(name="opencode-output", isDaemon=true) {
                 runCatching { output.use { while(it.readLine()!=null) {} } }
                 val code = proc.waitFor()
@@ -78,6 +97,11 @@ private object Core {
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Use Rune's built-in launch banner only while the local service starts.
+        if (!Core.running()) {
+            val meta = Bundle().apply { putString(RuneActivity.META_SPLASH, RuneSplash.VALUE_BANNER) }
+            RuneSplash.createFromMetaData(this, meta)?.let { setContentView(it) }
+        }
         boot()
     }
     private fun boot() {
@@ -118,6 +142,11 @@ class RestartActivity : Activity() {
 }
 
 class DesktopActivity : RuneActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        runeView.onFirstFrame = { Log.i("OpenCode", "Desktop first frame presented") }
+    }
+
     override fun onResume() {
         super.onResume()
         if (!Core.running()) {

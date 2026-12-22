@@ -42,9 +42,39 @@ export function checkSources() {
   console.log(`Sources verified: OpenCode ${versions.opencode}, Rune ${versions.rune.slice(0, 9)}`)
 }
 
-export async function verify(path: string, compareBundle = false) {
-  const signing = run(["java", "-jar", signer, "verify", "--verbose", path])
+// Rune registers its methods at JNI_OnLoad. A missing or renamed Kotlin method fails the entire
+// registration even if the Rust library linked successfully. Compare against the final DEX.
+function verifyViewBindings(dex: string, lib: Buffer) {
+  const source = "upstream/rune/crates/rune/src/platform/android"
+  const expected = new Set<string>()
+  for (const path of new Bun.Glob("**/*.rs").scanSync({ cwd: source })) {
+    if (/tests?\.rs$|^media_jni[\\/]|^bridge\.rs$/.test(path)) continue
+    const rust = readFileSync(join(source, path), "utf8")
+    for (const [, name, signature] of rust.matchAll(/jni_method\(\s*c"(native\w+)",\s*c"([^"]+)"/g)) {
+      assert.ok(lib.includes(`${name}\0`) && lib.includes(`${signature}\0`), `JNI entry missing: ${name}`)
+      expected.add(name + signature)
+    }
+  }
+  const dump = run([join(tools, "dexdump"), dex])
+  const actual = new Set<string>()
+  const methods =
+    /\(in Ldev\/rune\/RuneView;\)\s+name\s+: '([^']+)'\s+type\s+: '([^']+)'\s+access\s+: [^\n]+\bNATIVE\b/g
+  for (const [, name, signature] of dump.matchAll(methods)) actual.add(name + signature)
+  assert.ok(expected.has("nativeInit(Ljava/lang/String;)V"))
+  assert.deepEqual(actual, expected, "RuneView native method signatures differ from Rune's JNI table")
+  console.log(`RuneView: verified ${actual.size} native methods in DEX against the JNI table`)
+}
+
+export function signingCertificate(path: string) {
+  const signing = run(["java", "-jar", signer, "verify", "--verbose", "--print-certs", path])
   assert.match(signing, /Verified using v[23] scheme .*true/)
+  const certificate = signing.match(/Signer #1 certificate SHA-256 digest: ([a-f0-9]{64})\b/)?.[1]
+  assert.ok(certificate, "APK signing certificate missing")
+  return certificate
+}
+
+export async function verify(path: string, compareBundle = false, folder = "verify") {
+  const certificate = signingCertificate(path)
   run([join(tools, "zipalign"), "-c", "-P", "16", "4", path])
   const info = run([join(tools, "aapt"), "dump", "badging", path])
   const manifest = readFileSync("android/AndroidManifest.xml", "utf8")
@@ -74,43 +104,54 @@ export async function verify(path: string, compareBundle = false) {
     "ThirdParty.md",
     "Highlights.md",
     "Ghostty.txt",
+    "ripgrep.txt",
     "Effect.txt",
   ])
     assert.ok(entries.includes(`assets/licenses/${name}`), `Missing license: ${name}`)
   assert.ok(!entries.some((x) => /\.(jks|keystore|env|pem)$/i.test(x)))
-  const dir = join(work, "verify")
+  assert.match(folder, /^verify(?:-emulator-\d+)?$/)
+  const dir = join(work, folder)
   rmSync(dir, { recursive: true, force: true })
   dirs(dir)
   const bin = `lib/${android.abi}/libbun.so`
+  const search = `lib/${android.abi}/librg.so`
   const app = `lib/${android.abi}/libopencode_mobile.so`
   const script = "assets/server.mjs"
   assert.ok(entries.includes(script) && !entries.includes("assets/runtime.mjs"))
-  run(["jar", "xf", path, app, bin, "classes.dex", "assets/versions.json", script], dir)
+  run(["jar", "xf", path, app, bin, search, "classes.dex", "assets/versions.json", script], dir)
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "assets/versions.json"), "utf8")), versions)
   if (compareBundle) {
     assert.equal(await sha(join(dir, script)), await sha(service), "Unexpected server bundle")
     assert.equal(await sha(join(dir, app)), await sha(join(staging, app)), "Unexpected Desktop library")
+    assert.equal(await sha(join(dir, search)), await sha(join(staging, search)), "Unexpected ripgrep")
   }
   const desktop = readFileSync(join(dir, app))
   for (const key of ["narrow-view-session", "narrow-tabs-trigger", "composer-dock", "OPENCODE_SERVER_URL"])
     assert.ok(desktop.includes(key), `Missing Desktop control or service: ${key}`)
   const server = readFileSync(join(dir, script), "utf8")
   assert.ok(server.includes("OCM_READY "))
+  for (const text of ["OCM_KEY_STDIN", "opencode.credential.v1", "OPENCODE_RIPGREP_PATH"])
+    assert.ok(server.includes(text), text)
   assert.ok(!/[a-zA-Z]:\\\\[^"\n]*\\\\node_modules\\\\/.test(server), "Server contains a Windows build path")
   assert.ok(!server.includes("local-test-key"), "Test provider found in packaged service")
   assert.equal(await sha(join(dir, bin)), android.bunSha256)
   const dex = readFileSync(join(dir, "classes.dex"))
+  verifyViewBindings(join(dir, "classes.dex"), desktop)
   for (const cls of [
     "Ldev/ocmobile/app/preview/MainActivity;",
     "Ldev/ocmobile/app/preview/ActivityFactory;",
     "Ldev/ocmobile/app/preview/RestartActivity;",
     "Ldev/ocmobile/app/preview/DesktopActivity;",
+    "Ldev/ocmobile/app/preview/ProviderKey;",
+    "AndroidKeyStore",
+    "OCM_KEY_STDIN",
+    "librg.so",
     "server.mjs",
     "Ldev/rune/RuneView;",
     "Ldev/rune/RuneActivity;",
   ])
     assert.ok(dex.includes(cls), cls)
-  for (const file of [bin, app]) {
+  for (const file of [bin, app, search]) {
     const elf = run([join(llvm, "llvm-readelf"), "-hlWd", join(dir, file)])
     assert.match(elf, /Machine:\s+AArch64/)
     for (const [, name] of elf.matchAll(/\(NEEDED\)\s+Shared library: \[([^\]]+)\]/g)) {
@@ -125,13 +166,22 @@ export async function verify(path: string, compareBundle = false) {
       segments.length && segments.every((l) => Number(l.trim().split(/\s+/).at(-1)) >= 16384),
       `ELF alignment: ${file}`,
     )
-    if (file === bin) assert.match(elf, /\/system\/bin\/linker64/)
+    if (file !== app) assert.match(elf, /\/system\/bin\/linker64/)
   }
   const exports = run([join(llvm, "llvm-nm"), "--dynamic", "--defined-only", join(dir, app)])
   assert.match(exports, /\bJNI_OnLoad\b/)
+  const imports = run([join(llvm, "llvm-readelf"), "--dyn-syms", "-W", join(dir, app)])
+  for (const symbol of ["malloc", "calloc", "realloc", "free", "posix_memalign"]) {
+    assert.match(
+      imports,
+      new RegExp(`\\bUND ${symbol}@LIBC\\b`),
+      `Desktop must use Android libc for ${symbol}`,
+    )
+  }
   console.log(
     "APK signature, alignment, manifest, DEX, Desktop controls, server, ABI, JNI and Bun digest verified",
   )
+  return certificate
 }
 
 if (import.meta.main) {

@@ -1,6 +1,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join, relative } from "node:path"
 import { root, llvm, target, android, sdk } from "./native"
+import { documents } from "./documents"
 import versions from "../versions.json"
 
 // Build the actual Desktop workspace. Platform changes apply only to the disposable copy.
@@ -16,11 +17,42 @@ const read = (path: string) => readFileSync(path, "utf8")
 function put(path: string, value: string) {
   if (!existsSync(path) || read(path) !== value) writeFileSync(path, value)
 }
+
+// Android has only 128 pthread keys per process. Desktop alone declares hundreds of thread
+// locals. Use Rune's single-key TLS bank; its macro expands to std::thread_local! on the host.
+function threadLocals(path: string, src: string) {
+  if (!src.includes("thread_local!") && !src.includes("thread::LocalKey")) return src
+  const crate = path.split("/", 2).join("/")
+  const manifest = read(join(base, crate, "Cargo.toml"))
+  const tls = /^rune[.\s]/m.test(manifest) ? "rune::tls" : "rune_core::tls"
+  if (tls === "rune_core::tls" && !/^rune-core[.\s]/m.test(manifest)) {
+    // The standalone telemetry transport has no Rune dependency and just one key.
+    if (crate === "crates/otlp-lite") return src
+    throw Error(`Review thread local storage in ${path}`)
+  }
+  return src
+    .replace(/^(\s*)(?:std::)?thread_local!/gm, `$1${tls}::thread_local!`)
+    .replaceAll("std::thread::LocalKey", `${tls}::LocalKey`)
+    .replace(", thread::LocalKey};", `};\nuse ${tls}::LocalKey;`)
+}
+
+// Rust's default Android TLS implementation lazily consumes one Bionic key for each of
+// these statics. Count the symbols before stripping and leave at least half for ART, the
+// graphics driver and other native libraries. Zero would indicate a changed symbol format.
+export function checkThreadLocals(file: string) {
+  const bytes = readFileSync(file)
+  const marker = Buffer.from("__RUST_STD_INTERNAL_VAL")
+  let count = 0
+  for (let pos = bytes.indexOf(marker); pos >= 0; pos = bytes.indexOf(marker, pos + marker.length)) count++
+  if (!count || count > 64) throw Error(`Review Android TLS usage: ${count} Rust thread locals`)
+  console.log(`Android: ${count} Rust thread locals outside Rune's shared bank`)
+}
+
 function adapt(path: string, change: (src: string) => string) {
   const src = read(join(base, path))
   const result = change(src)
   if (result === src) throw Error(`Review Desktop platform adapter: ${path}`)
-  put(join(desktop, path), result)
+  put(join(desktop, path), threadLocals(path, result))
 }
 
 export function prepare() {
@@ -32,6 +64,17 @@ export function prepare() {
       recursive: true,
       filter: (p) => !["target", "docs", "node_modules"].includes(relative(base, p)),
     })
+  }
+  const tls = join(staging, "tls-revision")
+  if (!existsSync(stamp) || !existsSync(tls) || read(tls) !== versions.commit) {
+    for (const entry of new Bun.Glob("**/*.rs").scanSync(base)) {
+      const path = entry.replaceAll("\\", "/")
+      if (!/^(apps\/desktop|(?:crates|features)\/[^/]+)\/src\//.test(path)) continue
+      const src = read(join(base, path))
+      const result = threadLocals(path, src)
+      if (result !== src) put(join(desktop, path), result)
+    }
+    put(tls, versions.commit)
     put(stamp, versions.commit)
   }
   const rune = relative(desktop, join(root, "upstream/rune")).replaceAll("\\", "/")
@@ -81,6 +124,7 @@ export function prepare() {
     ),
   )
   put(join(desktop, "apps/desktop/src/android.rs"), read(join(root, "android/desktop.rs")))
+  documents(adapt)
   adapt("apps/desktop/src/workspace/lifecycle/launch/last_exit/os/unix.rs", (src) =>
     src.replace(/fn siginfo_fault_addr[^]*?\n}/, (fn) =>
       fn.replaceAll('target_os = "linux"', 'any(target_os = "linux", target_os = "android")'),
@@ -169,6 +213,27 @@ fn folder_of(name: &str) -> String { name.replace(['(', ')'], "").split_whitespa
   adapt("crates/terminal/build.rs", (src) =>
     src
       .replace(
+        "fn emit_link(archive: &Path, target: &str) {",
+        `$&
+    // Ghostty's freestanding Wuffs shim exports weak, hidden calloc/free stubs. On ELF they
+    // otherwise intercept even Rust's allocations in this shared library. Keep them local to
+    // their own object, including for an existing cache entry or an offline archive override.
+    if target == "aarch64-linux-android" {
+        let dir = cargo_out_dir().join("bionic");
+        fs::create_dir_all(&dir).expect("create Android archive directory");
+        let status = Command::new(cargo_env("OCM_OBJCOPY"))
+            .args(["--localize-symbol=calloc", "--localize-symbol=free", "--localize-symbol=memset"])
+            .arg(archive).arg(dir.join("libghostty-vt.a"))
+            .status().expect("run NDK llvm-objcopy");
+        assert!(status.success(), "prepare Android Ghostty library");
+        println!("cargo:rerun-if-changed={}", archive.display());
+        println!("cargo:rerun-if-env-changed=OCM_OBJCOPY");
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=static=ghostty-vt");
+        return;
+    }`,
+      )
+      .replace(
         '"aarch64-apple-darwin" => Ok("aarch64-macos"),',
         '"aarch64-linux-android" => Ok("aarch64-linux-android"),\n        $&',
       )
@@ -231,6 +296,7 @@ export function compile(device: boolean) {
         ...(device ? { CARGO_PROFILE_DEV_OPT_LEVEL: "1", CARGO_PROFILE_DEV_CODEGEN_UNITS: "64" } : {}),
         ZIG: process.env.ZIG ?? (existsSync(zig) ? zig : undefined),
         GHOSTTY_VT_LIB: device ? process.env.OCM_GHOSTTY_ANDROID : process.env.OCM_GHOSTTY_WINDOWS,
+        OCM_OBJCOPY: join(llvm, "llvm-objcopy.exe"),
         CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: clang,
         CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: `-Clink-arg=${arch} -Clink-arg=-Wl,-z,max-page-size=16384 -Clink-arg=-Wl,-z,defs`,
         CC_aarch64_linux_android: clang,
@@ -252,6 +318,7 @@ export function compile(device: boolean) {
       .slice(-3200),
   )
   if (!p.success) throw Error(`Desktop ${device ? "Android" : "Windows"} build failed`)
+  if (device) checkThreadLocals(output)
 }
 
 if (import.meta.main) compile(!Bun.argv.includes("--host"))
