@@ -10,6 +10,7 @@ import { readEndpoint } from "./service"
 import {
   config,
   connectProvider,
+  contextChecks,
   events,
   importCheck,
   model,
@@ -55,6 +56,8 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
     assert.ok(!history.includes("local-test-key"))
     console.log("Local fixture: Russian prompt, streamed response and message history passed")
     await stream.next("session.execution.succeeded")
+    await contextChecks(api, id)
+    console.log("Session context: usage buckets and raw parts passed")
     await permissionChecks(api, id, stream, (name, expected) => {
       if (expected === undefined) assert.ok(!shell("ls", "-1", directory).split(/\r?\n/).includes(name))
       else assert.equal(shell("cat", `${directory}/${name}`), expected)
@@ -77,7 +80,9 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
   try {
     assert.equal(term.data.command, "/system/bin/sh")
     await terminal(api, pty, "TEST_VAR=verified\recho $TEST_VAR-pty\r")
-    assert.ok((await (await request(api, `${endpoint}/read`)).text()).includes("verified-pty"))
+    const snapshot = await (await request(api, `${endpoint}/read`)).text()
+    assert.ok(snapshot.includes("verified-pty"))
+    assert.ok(snapshot.includes("Workspace $ "), "Expected the short Android shell prompt")
   } finally {
     await request(api, pty, undefined, "DELETE")
   }
@@ -111,14 +116,29 @@ async function launch<T>(
   const proc = Bun.spawn([...command, "shell", "-T", args.join(" ")], {
     stdout: "pipe",
     stdin: "pipe",
-    stderr: "ignore",
+    stderr: "pipe",
   })
+  // This process runs only the disposable test profile. Report the failure class, never
+  // dump Bun's minified source lines, request bodies, credentials or the launcher handshake.
+  const failure = (async () => {
+    const decoder = new TextDecoder()
+    let tail = ""
+    for await (const bytes of proc.stderr)
+      tail = (tail + decoder.decode(bytes, { stream: true })).slice(-4096)
+    return tail.match(
+      /\b(?:[A-Z][a-zA-Z]*Error|E[A-Z_]{3,}|SIG[A-Z]{3,}|Permission denied|Aborted|Killed|Segmentation fault)\b/,
+    )?.[0]
+  })()
   const timeout = 600000 // ARM64 software emulation on x64 can be much slower than a phone.
   const timer = setTimeout(() => proc.kill(), timeout)
   try {
     proc.stdin.write(dataKey)
     await proc.stdin.flush()
-    const ready = await readEndpoint(proc.stdout)
+    const ready = await readEndpoint(proc.stdout).catch(async (error) => {
+      const exit = await proc.exited
+      const reason = await failure
+      throw Error(`Android service startup: exit ${exit}${reason ? ` (${reason})` : ""}`, { cause: error })
+    })
     clearTimeout(timer)
     const local = adb("forward", "tcp:0", `tcp:${ready.port}`)
     assert.match(local, /^\d+$/)

@@ -6,6 +6,7 @@
     "build": "bun scripts/build.ts",
     "native": "bun scripts/desktop.ts",
     "check": "bun scripts/check.ts",
+    "archive": "bun scripts/archive.ts",
     "update": "bun scripts/update.ts",
     "test": "bun scripts/test.ts",
     "test:android": "bun scripts/android-service.ts",

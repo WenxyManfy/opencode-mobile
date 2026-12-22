@@ -4,7 +4,7 @@ import { android, sdk } from "./native"
 import { apk, run, sha } from "./tools"
 import { checkSources, verify } from "./check"
 
-export async function emulator() {
+export async function emulator(mode: "app" | "service" = "service") {
   const serial = Bun.argv[2]
   if (!/^emulator-\d+$/.test(serial ?? "")) throw Error("Specify emulator-<port> [adb-port]")
   const port = Bun.argv[3] ?? process.env.ANDROID_ADB_SERVER_PORT ?? "5037"
@@ -21,7 +21,7 @@ export async function emulator() {
   assert.ok(api >= android.min)
   console.log(`Android API ${api} · ${android.abi} · ${serial}`)
   checkSources()
-  const folder = `verify-${serial}`
+  const folder = mode === "app" ? `verify-app-${serial}` : `verify-${serial}`
   await verify(apk, false, folder)
   const digest = await sha(apk)
   assert.equal(digest, (await Bun.file(`${apk}.sha256`).text()).split(" ")[0])

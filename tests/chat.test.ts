@@ -10,6 +10,7 @@ import {
   auth,
   config,
   connectProvider,
+  contextChecks,
   events,
   importCheck,
   model,
@@ -54,6 +55,7 @@ test("bundled server: live chat, SSE, permissions, files, restart and Desktop", 
         expect(log).toContain("Ответ получен")
         expect(log).not.toContain("local-test-key")
         await stream.next("session.execution.succeeded")
+        await contextChecks(api, id)
         await permissionChecks(api, id, stream, (name, expected) => {
           const file = join(directory, name)
           if (expected === undefined) expect(existsSync(file)).toBe(false)

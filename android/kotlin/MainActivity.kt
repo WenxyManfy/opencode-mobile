@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.system.Os
 import android.util.Log
+import android.view.Window
 import dev.rune.RuneActivity
 import dev.rune.RuneSplash
 import java.io.File
@@ -97,6 +98,8 @@ private object Core {
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // RuneSplash takes its label colour from uiMode and its background from the window theme.
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
         // Use Rune's built-in launch banner only while the local service starts.
         if (!Core.running()) {
             val meta = Bundle().apply { putString(RuneActivity.META_SPLASH, RuneSplash.VALUE_BANNER) }

@@ -109,7 +109,7 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   ])
     assert.ok(entries.includes(`assets/licenses/${name}`), `Missing license: ${name}`)
   assert.ok(!entries.some((x) => /\.(jks|keystore|env|pem)$/i.test(x)))
-  assert.match(folder, /^verify(?:-emulator-\d+)?$/)
+  assert.match(folder, /^verify(?:(?:-app)?-emulator-\d+)?$/)
   const dir = join(work, folder)
   rmSync(dir, { recursive: true, force: true })
   dirs(dir)

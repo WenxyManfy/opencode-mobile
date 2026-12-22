@@ -7,8 +7,17 @@ import { Readable } from "node:stream"
 import { emulator } from "./emulator"
 import { apk, work } from "./tools"
 
-const { command, adb, shell, api, digest, serial } = await emulator()
+const { command, adb, shell, api, digest, serial } = await emulator("app")
 const name = "dev.ocmobile.app.preview"
+async function capture(label: string) {
+  const screen = Bun.spawnSync([...command, "exec-out", "screencap", "-p"], { timeout: 180000 })
+  assert.ok(screen.success && screen.stdout.readUInt32BE(0) === 0x89504e47)
+  const target = join(work, `${serial}-${label}.png`)
+  await Bun.write(target, screen.stdout)
+  const image = await Bun.file(target).image().metadata()
+  assert.ok(image.width && image.height, "Invalid screenshot")
+  return target
+}
 assert.equal(shell("getprop", "sys.boot_completed"), "1", "Wait for Android to boot")
 if (!Bun.argv.includes("--installed")) {
   const result = adb("install", "--no-incremental", "-r", apk)
@@ -24,8 +33,17 @@ if (api >= 33) shell("cmd", "locale", "set-app-locales", name, "--locales", "ru-
 shell("cmd", "activity", "force-stop", name)
 const marker = crypto.randomUUID()
 shell("log", "-p", "i", "-t", "OCMTest", marker)
-const result = shell("cmd", "activity", "start-activity", "-n", `${name}/.MainActivity`)
+const splash = Bun.argv.includes("--splash")
+const result = shell(
+  "cmd",
+  "activity",
+  "start-activity",
+  ...(splash ? ["-W"] : []),
+  "-n",
+  `${name}/.MainActivity`,
+)
 assert.match(result, /Starting: Intent/)
+if (splash) console.log(`Launch screenshot: ${await capture("launch")}`)
 const proc = Bun.spawn(
   [
     ...command,
@@ -80,12 +98,7 @@ try {
   assert.ok(frame && pid, "No first frame from the installed client")
   assert.equal(shell("pidof", name), pid)
   assert.ok(shell("dumpsys", "activity", "activities").includes(`${name}/.DesktopActivity`))
-  const screen = Bun.spawnSync([...command, "exec-out", "screencap", "-p"], { timeout: 180000 })
-  assert.ok(screen.success && screen.stdout.readUInt32BE(0) === 0x89504e47)
-  const target = join(work, `${serial}-first.png`)
-  await Bun.write(target, screen.stdout)
-  const image = await Bun.file(target).image().metadata()
-  assert.ok(image.width && image.height, "Invalid screenshot")
+  const target = await capture("first")
   assert.equal(shell("pidof", name), pid, "Desktop exited after drawing the first frame")
   console.log(`Desktop first frame presented; inspect ${target}`)
 } finally {

@@ -100,6 +100,17 @@ export async function connectProvider(api: Endpoint, stream: Awaited<ReturnType<
   ).arrayBuffer()
 }
 
+// The bundled context panel uses these experimental API shapes.
+export async function contextChecks(api: Endpoint, id: string) {
+  const root = `experimental/session/${id}/context`
+  const usage = (await (await request(api, `${root}/usage`)).json()) as { data: { buckets: unknown[] } }
+  if (!Array.isArray(usage.data.buckets)) throw Error("Missing session context buckets")
+  const raw = (await (await request(api, `${root}/raw?includePrompt=true`)).json()) as {
+    data: { parts: unknown[] }
+  }
+  if (!Array.isArray(raw.data.parts) || !raw.data.parts.length) throw Error("Missing raw context parts")
+}
+
 export async function searchChecks(api: Endpoint, id: string) {
   await (await request(api, `session/${id}/prompt`, { text: "save-search" })).arrayBuffer()
   await (await request(api, `experimental/session/${id}/wait`, {})).arrayBuffer()

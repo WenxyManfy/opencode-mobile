@@ -106,6 +106,9 @@ function open(input: Input, id: number) {
     ...(windows
       ? { USERPROFILE: home, SystemRoot: system, TMP: home, TEMP: home, COMSPEC: defaultShell }
       : { ANDROID_ROOT: "/system", ANDROID_DATA: "/data" }),
+    // Android's /system/etc/mkshrc forces the full private path into the prompt. On a phone
+    // it wraps over the command. Let mksh expand the working directory's name on each prompt.
+    ...(shell === "/system/bin/sh" ? { ENV: "/dev/null", PS1: "${PWD##*/} $ " } : {}),
     ...input.env,
   }
   const clients = new Set<Client>()

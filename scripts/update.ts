@@ -1,8 +1,16 @@
-import { existsSync, readFileSync, writeFileSync, rmSync, mkdtempSync } from "node:fs"
-import { join } from "node:path"
+import {
+  copyFileSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+  mkdtempSync,
+  renameSync,
+} from "node:fs"
+import { basename, dirname, join } from "node:path"
 import { root } from "./native"
-import { dirs, run, work } from "./tools"
-import { checkSources } from "./check"
+import { apk, dirs, run, sha, work } from "./tools"
+import { checkSources, signingCertificate } from "./check"
 import current from "../versions.json"
 
 const github = "https://github.com/anomalyco"
@@ -60,6 +68,16 @@ function cloneSource(cwd: string, name: string, reference: string, rehearse: boo
   return run(["git", "rev-parse", "HEAD"], path)
 }
 
+async function checkedUpdate(folder: string, previous?: string) {
+  const path = join(folder, basename(apk))
+  if (readFileSync(`${path}.sha256`, "utf8").trim() !== `${await sha(path)}  ${basename(apk)}`)
+    throw Error(`Invalid APK checksum: ${path}`)
+  const certificate = signingCertificate(path)
+  if (previous && existsSync(previous) && signingCertificate(previous) !== certificate)
+    throw Error(`Update signed with a different certificate: ${path}`)
+  return path
+}
+
 async function update() {
   const option = Bun.argv[2] ?? "--check"
   if (option === "--help") {
@@ -75,8 +93,18 @@ async function update() {
       : stableTag(option)
   const next = tag.slice(1)
   console.log(`Installed: v${current.opencode} · Candidate: ${tag}`)
-  if (option === "--check" || (!rehearsal && next === current.opencode)) return
+  if (option === "--check") return
+  if (!rehearsal && next === current.opencode) {
+    console.log(`Уже используется OpenCode ${next}.`)
+    return
+  }
   if (!rehearsal && !Bun.semver.satisfies(next, `>${current.opencode}`)) throw Error("Downgrade refused")
+  const updates = join(dirname(apk), "updates")
+  const release = join(updates, tag)
+  if (!rehearsal && existsSync(release)) {
+    console.log(`Обновление уже собрано: ${await checkedUpdate(release, apk)}`)
+    return
+  }
   if (run(["git", "status", "--porcelain"]))
     throw Error("Commit the current changes before preparing an update")
   const branch = `${rehearsal ? "rehearse" : "update"}-${tag}`
@@ -127,14 +155,25 @@ async function update() {
   writeFileSync(join(cwd, manifest), updated)
   step(cwd, [process.execPath, "install", "--ignore-scripts", ...(rehearsal ? ["--frozen-lockfile"] : [])])
   for (const task of ["test", "build", "check"]) step(cwd, [process.execPath, "run", task])
+  // Make the new build easy to find without replacing the current preview or merging code.
+  const parent = rehearsal ? join(cwd, "releases/updates") : updates
+  dirs(parent)
+  const temp = mkdtempSync(join(parent, ".verified-"))
+  try {
+    for (const name of [basename(apk), `${basename(apk)}.sha256`])
+      copyFileSync(join(cwd, "releases", name), join(temp, name))
+    // Rehearsals use a throwaway checkout with a separate test signing key.
+    await checkedUpdate(temp, rehearsal ? join(cwd, "releases", basename(apk)) : apk)
+    renameSync(temp, join(parent, tag))
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
   if (rehearsal) {
     rmSync(cwd, { recursive: true, force: true, maxRetries: 3 })
     console.log("Clean rebuild rehearsal passed. Temporary checkout removed.")
     return
   }
-  console.log(
-    `Candidate verified: ${cwd}\nReview before committing or merging ${branch}. Main checkout unchanged.`,
-  )
+  console.log(`Готово: ${join(release, basename(apk))}\nИсходники для проверки: ${cwd} (${branch})`)
 }
 
 if (import.meta.main) await update()
