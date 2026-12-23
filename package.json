@@ -9,6 +9,7 @@
     "archive": "bun scripts/archive.ts",
     "update": "bun scripts/update.ts",
     "test": "bun scripts/test.ts",
+    "test:archive": "bun scripts/check-archive.ts",
     "test:android": "bun scripts/android-service.ts",
     "test:app": "bun scripts/android-app.ts",
     "test:display": "bun scripts/android-display.ts",
