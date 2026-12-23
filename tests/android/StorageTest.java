@@ -14,6 +14,7 @@ import android.provider.DocumentsContract.Document;
 import android.provider.DocumentsContract.Root;
 import dev.ocmobile.app.preview.ProviderKey;
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
@@ -52,6 +53,15 @@ public final class StorageTest extends Instrumentation {
         }
     }
 
+    private static void checkActions(ContentResolver resolver, Uri uri, boolean rename, boolean delete) {
+        try (Cursor cursor = resolver.query(uri, new String[]{Document.COLUMN_FLAGS}, null, null, null)) {
+            require(cursor.moveToFirst());
+            int flags = cursor.getInt(0);
+            require(((flags & Document.FLAG_SUPPORTS_RENAME) != 0) == rename);
+            require(((flags & Document.FLAG_SUPPORTS_DELETE) != 0) == delete);
+        }
+    }
+
     private void documents(Context app) throws Exception {
         stage = "document root";
         String authority = app.getPackageName() + ".projects";
@@ -73,8 +83,13 @@ public final class StorageTest extends Instrumentation {
         require(id.equals("projects/" + name));
         Path folder = app.getFilesDir().toPath().resolve(id);
         try {
+            stage = "project folder actions";
+            checkActions(resolver, root, false, false);
+            checkActions(resolver, dir, true, true);
             stage = "document write and append";
             Uri file = DocumentsContract.createDocument(resolver, dir, "text/plain", "Пример.txt");
+            checkActions(resolver, dir, true, false);
+            checkActions(resolver, file, true, true);
             write(resolver, file, "wt", "Привет\n");
             write(resolver, file, "wa", "Android");
             String text = "Привет\nAndroid";
@@ -91,6 +106,17 @@ public final class StorageTest extends Instrumentation {
             write(resolver, copy, "w", "large");
             write(resolver, copy, "rwt", "xy");
             verify(resolver, copy, "xy");
+            stage = "rename collision";
+            try {
+                require(DocumentsContract.renameDocument(resolver, copy, "Пример.txt") == null);
+            } catch (FileNotFoundException expected) {}
+            verify(resolver, file, text);
+            verify(resolver, copy, "xy");
+            stage = "rename document";
+            copy = DocumentsContract.renameDocument(resolver, copy, "Копия 📂.txt");
+            require(DocumentsContract.getDocumentId(copy).equals(id + "/Копия 📂.txt"));
+            require(Files.exists(folder.resolve("Копия 📂.txt")));
+            verify(resolver, copy, "xy");
             require(DocumentsContract.deleteDocument(resolver, copy));
             stage = "listing and metadata";
             Uri children = DocumentsContract.buildChildDocumentsUri(authority, id);
@@ -102,8 +128,29 @@ public final class StorageTest extends Instrumentation {
             }
             verify(resolver, file, text);
             require(DocumentsContract.deleteDocument(resolver, file));
+            stage = "rename folder and retain contents";
+            Uri sub = DocumentsContract.createDocument(resolver, dir, Document.MIME_TYPE_DIR, "Глава");
+            Uri page = DocumentsContract.createDocument(resolver, sub, "text/plain", "page.txt");
+            write(resolver, page, "wt", text);
+            sub = DocumentsContract.renameDocument(resolver, sub, "Глава 1");
+            require(DocumentsContract.getDocumentId(sub).equals(id + "/Глава 1"));
+            page = DocumentsContract.buildDocumentUri(authority, id + "/Глава 1/page.txt");
+            try {
+                require(!DocumentsContract.deleteDocument(resolver, sub));
+            } catch (FileNotFoundException expected) {}
+            verify(resolver, page, text);
+            stage = "delete empty folder";
+            require(DocumentsContract.deleteDocument(resolver, page));
+            checkActions(resolver, sub, true, true);
+            require(DocumentsContract.deleteDocument(resolver, sub));
+            require(DocumentsContract.deleteDocument(resolver, dir));
+            require(!Files.exists(folder));
         } finally {
-            // The provider deliberately does not offer recursive directory deletion.
+            for (String sub : new String[]{"Глава", "Глава 1"}) {
+                Files.deleteIfExists(folder.resolve(sub).resolve("page.txt"));
+                Files.deleteIfExists(folder.resolve(sub));
+            }
+            Files.deleteIfExists(folder.resolve("Копия 📂.txt"));
             Files.deleteIfExists(folder.resolve("Пример (1).txt"));
             Files.deleteIfExists(folder.resolve("Пример.txt"));
             Files.deleteIfExists(folder);

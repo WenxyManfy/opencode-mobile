@@ -15,6 +15,8 @@ import android.system.StructStat
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.FileNotFoundException
+import java.nio.file.Files
+import java.nio.file.Paths
 
 // Android's Files app can copy projects in and out even when the Desktop service is stopped.
 // Only files/projects belongs to this provider. Android grants access to user-selected URIs.
@@ -24,11 +26,19 @@ class ProjectDocuments : DocumentsProvider() {
     private val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
         Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
 
-    override fun onCreate() = true
+    override fun onCreate(): Boolean {
+        System.loadLibrary("project_documents")
+        return true
+    }
+
+    // An atomic same-directory rename which never replaces an existing project entry.
+    private external fun renameEntry(parent: Int, from: ByteArray, to: ByteArray): Boolean
 
     private fun missing(): Nothing = throw FileNotFoundException("Project document unavailable")
     private fun valid(name: String) = name.isNotEmpty() && name != "." && name != ".." &&
-        '/' !in name && '\u0000' !in name && name.toByteArray().size <= 255
+        '/' !in name && '\u0000' !in name && name.toByteArray().let { it.size <= 255 && it.decodeToString() == name }
+
+    private fun protectedFolder(id: String) = id == root || id == "$root/Workspace"
 
     private fun parts(id: String): List<String> {
         if (id.length > 4096) missing()
@@ -52,7 +62,7 @@ class ProjectDocuments : DocumentsProvider() {
 
     // Hold each parent open while resolving its child. A concurrent shell rename must not
     // make a validated path follow a symlink. Os.openat isn't part of the Android Java API.
-    private fun <T> directory(names: List<String>, block: (File) -> T): T {
+    private fun <T> directory(names: List<String>, block: (File, Int) -> T): T {
         var held: ParcelFileDescriptor? = null
         try {
             var dir = requireContext().filesDir
@@ -63,7 +73,7 @@ class ProjectDocuments : DocumentsProvider() {
                 held = next
                 dir = File("/proc/self/fd/${next.fd}")
             }
-            return block(dir)
+            return block(dir, held?.fd ?: -1)
         } catch (_: ErrnoException) {
             missing()
         } finally { held?.close() }
@@ -71,7 +81,7 @@ class ProjectDocuments : DocumentsProvider() {
 
     private fun <T> document(id: String, block: (File) -> T): T {
         val names = parts(id)
-        return directory(names.dropLast(1)) { block(File(it, names.last())) }
+        return directory(names.dropLast(1)) { parent, _ -> block(File(parent, names.last())) }
     }
 
     override fun queryRoots(projection: Array<out String>?): Cursor {
@@ -89,6 +99,10 @@ class ProjectDocuments : DocumentsProvider() {
         return cursor
     }
 
+    private fun emptyDirectory(file: File) = open(file.path, O_RDONLY, true).use { fd ->
+        Files.newDirectoryStream(Paths.get("/proc/self/fd/${fd.fd}")).use { !it.iterator().hasNext() }
+    }
+
     private fun include(cursor: MatrixCursor, id: String, file: File) {
         val stat = Os.lstat(file.path)
         val dir = S_ISDIR(stat.st_mode)
@@ -97,8 +111,10 @@ class ProjectDocuments : DocumentsProvider() {
             MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
         val flags = when {
             id == root -> Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_DIR_BLOCKS_OPEN_DOCUMENT_TREE
-            dir -> Document.FLAG_DIR_SUPPORTS_CREATE
-            else -> Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_DELETE
+            dir && protectedFolder(id) -> Document.FLAG_DIR_SUPPORTS_CREATE
+            dir -> Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_SUPPORTS_RENAME or
+                (if (emptyDirectory(file)) Document.FLAG_SUPPORTS_DELETE else 0)
+            else -> Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
         }
         cursor.newRow().apply {
             add(Document.COLUMN_DOCUMENT_ID, id)
@@ -115,7 +131,7 @@ class ProjectDocuments : DocumentsProvider() {
 
     override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
         val cursor = MatrixCursor(projection ?: columns)
-        directory(parts(parentDocumentId)) { dir ->
+        directory(parts(parentDocumentId)) { dir, _ ->
             for (file in dir.listFiles() ?: missing()) {
                 if (!valid(file.name)) continue
                 try { include(cursor, "$parentDocumentId/${file.name}", file) }
@@ -165,7 +181,7 @@ class ProjectDocuments : DocumentsProvider() {
         val dir = mimeType == Document.MIME_TYPE_DIR
         val dot = if (dir) -1 else displayName.lastIndexOf('.')
         val split = if (dot > 0) dot else displayName.length
-        return directory(parts(parentDocumentId)) { parent ->
+        return directory(parts(parentDocumentId)) { parent, _ ->
             for (i in 0..999) {
                 val name = if (i == 0) displayName else displayName.substring(0, split) + " ($i)" + displayName.substring(split)
                 val id = "$parentDocumentId/$name"
@@ -185,9 +201,27 @@ class ProjectDocuments : DocumentsProvider() {
         }
     }
 
+    override fun renameDocument(documentId: String, displayName: String): String? {
+        val names = parts(documentId)
+        val parent = documentId.substringBeforeLast('/')
+        val next = "$parent/$displayName"
+        if (protectedFolder(documentId) || protectedFolder(next) || !valid(displayName) || next.length > 4096) missing()
+        directory(names.dropLast(1)) { dir, fd ->
+            val stat = Os.lstat(File(dir, names.last()).path)
+            if (!regular(stat) && !S_ISDIR(stat.st_mode)) missing()
+            if (next != documentId && !renameEntry(fd, names.last().toByteArray(), displayName.toByteArray())) missing()
+        }
+        if (next == documentId) return null
+        changed(parent)
+        return next
+    }
+
     override fun deleteDocument(documentId: String) {
+        if (protectedFolder(documentId)) missing()
         document(documentId) {
-            if (!regular(Os.lstat(it.path))) missing()
+            val stat = Os.lstat(it.path)
+            if (!regular(stat) && !S_ISDIR(stat.st_mode)) missing()
+            // remove(3) fails for nonempty directories. Never recurse through project contents.
             Os.remove(it.path)
         }
         changed(documentId.substringBeforeLast('/'))

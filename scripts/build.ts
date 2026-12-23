@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, readdirSync, rmSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { android, llvm, root } from "./native"
+import { android, llvm, root, target } from "./native"
 import { compile, output } from "./desktop"
 import { bundle, service } from "./bundle"
 import { dex } from "./dex"
@@ -69,6 +69,22 @@ async function runtime() {
 }
 
 function pack() {
+  run([
+    join(llvm, "clang.exe"),
+    `--target=${target}${android.min}`,
+    "-shared",
+    "-fPIC",
+    "-Os",
+    "-Wall",
+    "-Werror",
+    "-Wl,-z,max-page-size=16384",
+    "-Wl,-z,defs",
+    "-Wl,-soname,libproject_documents.so",
+    "-s",
+    "android/project_documents.c",
+    "-o",
+    join(libs, "libproject_documents.so"),
+  ])
   const aapt = join(tools, "aapt2")
   const res = join(work, "desktop-res")
   dirs(join(res, "drawable-nodpi"))
