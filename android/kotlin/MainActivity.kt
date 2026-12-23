@@ -5,6 +5,8 @@ import android.app.AlertDialog
 import android.app.AppComponentFactory
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -145,9 +147,25 @@ class RestartActivity : Activity() {
 }
 
 class DesktopActivity : RuneActivity() {
+    private var densityDpi = 0
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        densityDpi = resources.configuration.densityDpi
         runeView.onFirstFrame = { Log.i("OpenCode", "Desktop first frame presented") }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Display size can change the density without resizing the pixel buffer. In that case
+        // SurfaceView doesn't call surfaceChanged and Rune keeps the old scale until rotation.
+        if (newConfig.densityDpi == densityDpi) return
+        densityDpi = newConfig.densityDpi
+        val holder = runeView.holder
+        val frame = holder.surfaceFrame
+        if (holder.surface.isValid && !frame.isEmpty) {
+            runeView.surfaceChanged(holder, PixelFormat.UNKNOWN, frame.width(), frame.height())
+        }
     }
 
     override fun onResume() {

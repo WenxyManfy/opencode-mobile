@@ -2,6 +2,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } fr
 import { join, relative } from "node:path"
 import { root, llvm, target, android, sdk } from "./native"
 import { documents } from "./documents"
+import { phoneLayout } from "./phone-layout"
 import versions from "../versions.json"
 
 // Build the actual Desktop workspace. Platform changes apply only to the disposable copy.
@@ -55,7 +56,7 @@ function adapt(path: string, change: (src: string) => string) {
   put(join(desktop, path), threadLocals(path, result))
 }
 
-export function prepare() {
+export function prepare(device = true) {
   const stamp = join(staging, "revision")
   if (!existsSync(stamp) || read(stamp) !== versions.commit) {
     rmSync(staging, { recursive: true, force: true })
@@ -125,6 +126,22 @@ export function prepare() {
   )
   put(join(desktop, "apps/desktop/src/android.rs"), read(join(root, "android/desktop.rs")))
   documents(adapt)
+  // Android has one SurfaceView, so it cannot use Desktop's multi-window loop. Get the same
+  // persistent first window ID as the desktop launcher. An empty ID drops every tab/draft write.
+  adapt("features/windows/src/registry.rs", (src) =>
+    src.replace("if host::harness_writes() {", 'if cfg!(target_os = "android") || host::harness_writes() {'),
+  )
+  adapt("apps/desktop/src/workspace/windows/open.rs", (src) =>
+    src.replaceAll(
+      "if !s.persists() || s.window.id.is_empty() {",
+      'if cfg!(target_os = "android") || !s.persists() || s.window.id.is_empty() {',
+    ),
+  )
+  // Both builds share the staging tree. Restore the upstream views when returning to Windows.
+  phoneLayout((path, change) => {
+    if (device) adapt(path, change)
+    else put(join(desktop, path), threadLocals(path, read(join(base, path))))
+  })
   adapt("apps/desktop/src/workspace/lifecycle/launch/last_exit/os/unix.rs", (src) =>
     src.replace(/fn siginfo_fault_addr[^]*?\n}/, (fn) =>
       fn.replaceAll('target_os = "linux"', 'any(target_os = "linux", target_os = "android")'),
@@ -261,7 +278,7 @@ fn folder_of(name: &str) -> String { name.replace(['(', ')'], "").split_whitespa
 export function compile(device: boolean) {
   if (device && !sdk) throw Error("Set ANDROID_HOME to the Android SDK directory")
   if (process.platform !== "win32") throw Error("This preview build targets a Windows x64 build host")
-  prepare()
+  prepare(device)
   const clang = join(llvm, "clang.exe")
   const arch = `--target=${target}${android.min}`
   const zig = "D:/tools/zig/zig-x86_64-windows-0.17.0/zig.exe"

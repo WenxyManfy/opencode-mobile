@@ -65,6 +65,15 @@ fn start() {
             launch::ready(s, tx)
         });
     })
+    .on_focus(|s, focused, tx| {
+        s.window.focused = focused;
+        if focused {
+            crate::notifications::seen_routed(s);
+        } else {
+            crate::popup::dismiss_rune_fallback(s, tx);
+        }
+        crate::incoming::on_focus(s, focused, tx);
+    })
     .on_frame_observation_when(observations.gate(), move |ev| observations.observe(ev))
     .on_frame_drawn(|rt| {
         appearance::confirm_renderer_frame(rt.state.active_renderer(), rt.render_tier());
