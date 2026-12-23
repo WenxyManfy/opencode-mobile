@@ -1,0 +1,195 @@
+package dev.ocmobile.app.preview
+
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import android.provider.DocumentsContract.Root
+import android.provider.DocumentsProvider
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants.*
+import android.system.StructStat
+import android.webkit.MimeTypeMap
+import java.io.File
+import java.io.FileNotFoundException
+
+// Android's Files app can copy projects in and out even when the Desktop service is stopped.
+// Only files/projects belongs to this provider. Android grants access to user-selected URIs.
+class ProjectDocuments : DocumentsProvider() {
+    private val root = "projects"
+    private val authority get() = requireContext().packageName + ".projects"
+    private val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+        Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
+
+    override fun onCreate() = true
+
+    private fun missing(): Nothing = throw FileNotFoundException("Project document unavailable")
+    private fun valid(name: String) = name.isNotEmpty() && name != "." && name != ".." &&
+        '/' !in name && '\u0000' !in name && name.toByteArray().size <= 255
+
+    private fun parts(id: String): List<String> {
+        if (id.length > 4096) missing()
+        val parts = id.split('/')
+        if (parts.first() != root || !parts.all(::valid)) missing()
+        return parts
+    }
+
+    private fun regular(stat: StructStat) = S_ISREG(stat.st_mode) && stat.st_nlink == 1L
+
+    private fun open(path: String, flags: Int, directory: Boolean): ParcelFileDescriptor {
+        val fd = Os.open(path, flags or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK, S_IRUSR or S_IWUSR)
+        try {
+            val stat = Os.fstat(fd)
+            if (directory) {
+                if (!S_ISDIR(stat.st_mode)) missing()
+            } else if (!regular(stat)) missing()
+            return ParcelFileDescriptor.dup(fd)
+        } finally { Os.close(fd) }
+    }
+
+    // Hold each parent open while resolving its child. A concurrent shell rename must not
+    // make a validated path follow a symlink. Os.openat isn't part of the Android Java API.
+    private fun <T> directory(names: List<String>, block: (File) -> T): T {
+        var held: ParcelFileDescriptor? = null
+        try {
+            var dir = requireContext().filesDir
+            File(dir, root).mkdir()
+            for (name in names) {
+                val next = open(File(dir, name).path, O_RDONLY, true)
+                held?.close()
+                held = next
+                dir = File("/proc/self/fd/${next.fd}")
+            }
+            return block(dir)
+        } catch (_: ErrnoException) {
+            missing()
+        } finally { held?.close() }
+    }
+
+    private fun <T> document(id: String, block: (File) -> T): T {
+        val names = parts(id)
+        return directory(names.dropLast(1)) { block(File(it, names.last())) }
+    }
+
+    override fun queryRoots(projection: Array<out String>?): Cursor {
+        val cursor = MatrixCursor(projection ?: arrayOf(Root.COLUMN_ROOT_ID, Root.COLUMN_DOCUMENT_ID,
+            Root.COLUMN_TITLE, Root.COLUMN_ICON, Root.COLUMN_FLAGS, Root.COLUMN_MIME_TYPES, Root.COLUMN_AVAILABLE_BYTES))
+        cursor.newRow().apply {
+            add(Root.COLUMN_ROOT_ID, root)
+            add(Root.COLUMN_DOCUMENT_ID, root)
+            add(Root.COLUMN_TITLE, "OpenCode")
+            add(Root.COLUMN_ICON, requireContext().applicationInfo.icon)
+            add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY or Root.FLAG_SUPPORTS_CREATE or Root.FLAG_SUPPORTS_IS_CHILD)
+            add(Root.COLUMN_MIME_TYPES, "*/*")
+            add(Root.COLUMN_AVAILABLE_BYTES, requireContext().filesDir.usableSpace)
+        }
+        return cursor
+    }
+
+    private fun include(cursor: MatrixCursor, id: String, file: File) {
+        val stat = Os.lstat(file.path)
+        val dir = S_ISDIR(stat.st_mode)
+        if (!dir && !regular(stat)) missing()
+        val type = if (dir) Document.MIME_TYPE_DIR else
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+        val flags = when {
+            id == root -> Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_DIR_BLOCKS_OPEN_DOCUMENT_TREE
+            dir -> Document.FLAG_DIR_SUPPORTS_CREATE
+            else -> Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_DELETE
+        }
+        cursor.newRow().apply {
+            add(Document.COLUMN_DOCUMENT_ID, id)
+            add(Document.COLUMN_DISPLAY_NAME, if (id == root) "OpenCode" else file.name)
+            add(Document.COLUMN_MIME_TYPE, type)
+            add(Document.COLUMN_FLAGS, flags)
+            add(Document.COLUMN_SIZE, if (dir) null else stat.st_size)
+            add(Document.COLUMN_LAST_MODIFIED, stat.st_mtime * 1000L)
+        }
+    }
+
+    override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor =
+        MatrixCursor(projection ?: columns).apply { document(documentId) { include(this, documentId, it) } }
+
+    override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
+        val cursor = MatrixCursor(projection ?: columns)
+        directory(parts(parentDocumentId)) { dir ->
+            for (file in dir.listFiles() ?: missing()) {
+                if (!valid(file.name)) continue
+                try { include(cursor, "$parentDocumentId/${file.name}", file) }
+                catch (_: ErrnoException) { continue } // Removed while enumerating.
+                catch (_: FileNotFoundException) { continue } // Links and special files.
+            }
+        }
+        cursor.setNotificationUri(requireContext().contentResolver,
+            DocumentsContract.buildChildDocumentsUri(authority, parentDocumentId))
+        return cursor
+    }
+
+    override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
+        if (!documentId.startsWith("$parentDocumentId/")) return false
+        return try {
+            parts(parentDocumentId)
+            document(documentId) { val stat = Os.lstat(it.path); S_ISDIR(stat.st_mode) || regular(stat) }
+        } catch (_: FileNotFoundException) { false }
+    }
+
+    override fun openDocument(documentId: String, mode: String, signal: CancellationSignal?): ParcelFileDescriptor {
+        signal?.throwIfCanceled()
+        val flags = when (mode) {
+            "r" -> O_RDONLY
+            "w", "wt" -> O_WRONLY
+            "wa" -> O_WRONLY or O_APPEND
+            "rw", "rwt" -> O_RDWR
+            else -> missing()
+        }
+        return document(documentId) { file ->
+            if (!regular(Os.lstat(file.path))) missing()
+            val fd = open(file.path, flags, false)
+            // Truncate only after fstat has confirmed a regular file with a single link.
+            if (mode == "w" || mode.endsWith('t')) {
+                try { Os.ftruncate(fd.fileDescriptor, 0) }
+                catch (e: ErrnoException) { fd.close(); throw e }
+            }
+            fd
+        }
+    }
+
+    private fun changed(parent: String) = requireContext().contentResolver.notifyChange(
+        DocumentsContract.buildChildDocumentsUri(authority, parent), null)
+
+    override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
+        if (!valid(displayName)) missing()
+        val dir = mimeType == Document.MIME_TYPE_DIR
+        val dot = if (dir) -1 else displayName.lastIndexOf('.')
+        val split = if (dot > 0) dot else displayName.length
+        return directory(parts(parentDocumentId)) { parent ->
+            for (i in 0..999) {
+                val name = if (i == 0) displayName else displayName.substring(0, split) + " ($i)" + displayName.substring(split)
+                val id = "$parentDocumentId/$name"
+                if (id.length > 4096) missing()
+                val path = File(parent, name).path
+                try {
+                    if (dir) Os.mkdir(path, S_IRUSR or S_IWUSR or S_IXUSR)
+                    else open(path, O_CREAT or O_EXCL or O_WRONLY, false).close()
+                } catch (e: ErrnoException) {
+                    if (e.errno == EEXIST) continue
+                    throw e
+                }
+                changed(parentDocumentId)
+                return@directory id
+            }
+            missing()
+        }
+    }
+
+    override fun deleteDocument(documentId: String) {
+        document(documentId) {
+            if (!regular(Os.lstat(it.path))) missing()
+            Os.remove(it.path)
+        }
+        changed(documentId.substringBeforeLast('/'))
+    }
+}

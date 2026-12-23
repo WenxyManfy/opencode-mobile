@@ -92,6 +92,15 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   ]) {
     assert.ok(info.includes(flag), `Missing: ${flag}\n${info.slice(0, 650)}`)
   }
+  const xml = run([join(tools, "aapt"), "dump", "xmltree", path, "AndroidManifest.xml"])
+  const provider = xml.split(/\n\s*E: provider /).find((part) => part.includes('=".ProjectDocuments"'))
+  assert.ok(provider, "Missing project document provider")
+  assert.match(provider, /android:permission\([^)]+\)="android.permission.MANAGE_DOCUMENTS"/)
+  assert.match(provider, /android:authorities\([^)]+\)="dev.ocmobile.app.preview.projects"/)
+  for (const attr of ["exported", "grantUriPermissions"])
+    assert.match(provider, new RegExp(`android:${attr}\\([^)]+\\)=\\(type 0x12\\)0xffffffff`))
+  assert.ok(provider.includes('="android.content.action.DOCUMENTS_PROVIDER"'))
+  assert.ok(!xml.includes("android.permission.MANAGE_EXTERNAL_STORAGE"))
   const entries = run(["jar", "tf", path]).split(/\r?\n/)
   assert.ok(entries.includes("classes.dex") && entries.includes("assets/licenses/Bun.md"))
   for (const name of [
@@ -143,6 +152,8 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     "Ldev/ocmobile/app/preview/RestartActivity;",
     "Ldev/ocmobile/app/preview/DesktopActivity;",
     "Ldev/ocmobile/app/preview/ProviderKey;",
+    "Ldev/ocmobile/app/preview/ProjectDocuments;",
+    "Landroid/provider/DocumentsProvider;",
     "AndroidKeyStore",
     "OCM_KEY_STDIN",
     "librg.so",
