@@ -9,6 +9,9 @@ import { apk, work } from "./tools"
 
 const { command, adb, shell, api, digest, serial } = await emulator("app")
 const name = "dev.ocmobile.app.preview"
+const restore = Bun.argv.includes("--restore")
+const splash = Bun.argv.includes("--splash")
+assert.ok(!restore || !splash, "The foreground restoration test cannot capture a cold launch splash")
 async function capture(label: string) {
   const screen = Bun.spawnSync([...command, "exec-out", "screencap", "-p"], { timeout: 180000 })
   assert.ok(screen.success && screen.stdout.readUInt32BE(0) === 0x89504e47)
@@ -19,7 +22,7 @@ async function capture(label: string) {
   return target
 }
 assert.equal(shell("getprop", "sys.boot_completed"), "1", "Wait for Android to boot")
-if (!Bun.argv.includes("--installed")) {
+if (!restore && !Bun.argv.includes("--installed")) {
   const result = adb("install", "--no-incremental", "-r", apk)
   assert.match(result, /Success/)
   console.log("PackageManager: installed the signed APK")
@@ -29,25 +32,47 @@ const path = shell("cmd", "package", "path", name).match(
 )?.[1]
 assert.ok(path, "Missing base APK")
 assert.equal(shell("sha256sum", path).split(" ")[0], digest, "Installed APK differs from the build")
-if (api >= 33) shell("cmd", "locale", "set-app-locales", name, "--locales", "ru-RU")
-shell("cmd", "activity", "force-stop", name)
+// Match a real launcher tap, so Android can bring back the saved task after reclaiming the process.
+function launch() {
+  const result = shell(
+    "cmd",
+    "activity",
+    "start-activity",
+    ...(splash ? ["-W"] : []),
+    "-a",
+    "android.intent.action.MAIN",
+    "-c",
+    "android.intent.category.LAUNCHER",
+    "-f",
+    "0x10200000",
+    "-n",
+    `${name}/.MainActivity`,
+  )
+  assert.match(result, /Starting: Intent/)
+}
+const previous = restore ? shell("pidof", name) : ""
+if (restore) {
+  assert.match(previous, /^\d+$/)
+  const active = shell("dumpsys", "activity", "activities")
+  assert.ok(
+    active.split("\n").some((s) => /ResumedActivity.*dev\.ocmobile\.app\.preview\/\.DesktopActivity/.test(s)),
+    "Bring the installed Desktop preview to the foreground first",
+  )
+} else {
+  if (api >= 33) shell("cmd", "locale", "set-app-locales", name, "--locales", "ru-RU")
+  shell("cmd", "activity", "force-stop", name)
+}
 const marker = crypto.randomUUID()
 shell("log", "-p", "i", "-t", "OCMTest", marker)
-const splash = Bun.argv.includes("--splash")
-const result = shell(
-  "cmd",
-  "activity",
-  "start-activity",
-  ...(splash ? ["-W"] : []),
-  "-n",
-  `${name}/.MainActivity`,
-)
-assert.match(result, /Starting: Intent/)
+if (restore) shell("cmd", "input", "keyevent", "KEYCODE_HOME")
+else launch()
 if (splash) console.log(`Launch screenshot: ${await capture("launch")}`)
 const proc = Bun.spawn(
   [
     ...command,
     "logcat",
+    "-b",
+    "main,system,events,crash",
     "-v",
     "brief",
     "-s",
@@ -57,6 +82,9 @@ const proc = Bun.spawn(
     "AndroidRuntime:E",
     "DEBUG:F",
     "ActivityManager:W",
+    "wm_on_stop_called:I",
+    "am_proc_died:I",
+    "wm_restart_activity:I",
     "Rune:I",
   ],
   { stdout: "pipe", stderr: "inherit" },
@@ -66,6 +94,8 @@ try {
   let pid = ""
   let frame = false
   let started = false
+  let stopped = ""
+  let resumed = false
   for await (const line of createInterface({ input: Readable.from(proc.stdout) })) {
     if (line.includes(marker)) started = true
     if (!started) continue
@@ -78,6 +108,32 @@ try {
     const match = /^[IEWF]\/([\w.]+)\s*\(\s*(\d+)\): (.*)$/.exec(line)
     if (!match) continue
     const [, tag, processID, message] = match
+    if (
+      restore &&
+      processID === previous &&
+      tag === "wm_on_stop_called" &&
+      message.includes(`${name}.DesktopActivity`)
+    ) {
+      stopped = message.match(/^\[(\d+),/)?.[1] ?? ""
+      assert.ok(stopped)
+      // Keep the task and its saved instance. Only kill the background preview on this emulator.
+      shell("cmd", "activity", "kill", "--user", "current", name)
+      continue
+    }
+    if (restore && stopped && tag === "am_proc_died" && message.includes(`,${previous},${name},`)) {
+      console.log("Background process reclaimed; resuming the task from the launcher")
+      launch()
+      continue
+    }
+    if (
+      restore &&
+      stopped &&
+      tag === "wm_restart_activity" &&
+      message.includes(`,${stopped},`) &&
+      message.includes(`${name}/.DesktopActivity`)
+    ) {
+      resumed = true
+    }
     if (tag === "OpenCode" && /^Startup:|^Local service failed/.test(message)) throw Error(message)
     if (tag === "OpenCode" && message === "Local service ready") {
       pid = processID
@@ -96,9 +152,14 @@ try {
     }
   }
   assert.ok(frame && pid, "No first frame from the installed client")
+  if (restore) {
+    assert.notEqual(pid, previous)
+    assert.ok(resumed, "Android launched a new task instead of restoring DesktopActivity")
+    console.log("Saved DesktopActivity restarted with a new service and process")
+  }
   assert.equal(shell("pidof", name), pid)
   assert.ok(shell("dumpsys", "activity", "activities").includes(`${name}/.DesktopActivity`))
-  const target = await capture("first")
+  const target = await capture(restore ? "restored" : "first")
   assert.equal(shell("pidof", name), pid, "Desktop exited after drawing the first frame")
   console.log(`Desktop first frame presented; inspect ${target}`)
 } finally {
