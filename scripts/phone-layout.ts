@@ -175,7 +175,8 @@ export function phoneLayout(adapt: Adapt) {
   ])
 
   // Use the real desktop model preset menu (search, favorites, recent and effort) and the
-  // anchored menus for agents and speed. The empty-catalog flow still offers integrations.
+  // anchored menus for agents and speed. Open the same menu even before the first catalog
+  // read: picker_model_opening loads the list, and the header always offers Connect.
   patch("apps/desktop/src/session/composer/pickers/mod.rs", [
     [
       /fn picker_uses_drawer\(&self, kind: Kind\) -> bool \{[^]*?\n    }/,
@@ -183,13 +184,11 @@ export function phoneLayout(adapt: Adapt) {
     ],
     [
       /fn picker_model_presets\(&self\) -> bool \{[^]*?\n    }/,
-      `fn picker_model_presets(&self) -> bool {
-        !self.composer_ext.pickers.catalog.models.is_empty()
-    }`,
+      "fn picker_model_presets(&self) -> bool { true }",
     ],
     [
-      "crate::connect::open_unpaid(self, tx);",
-      "if self.picker_model_presets() { return false; }\n        $&",
+      /    fn picker_open_unpaid\(&mut self, tx: &mut Tx\) -> bool \{\s*crate::connect::open_unpaid\(self, tx\);\s*true\s*}\n/,
+      "",
     ],
     ["crate::tab_hints::picker_numbers(self)", "false"],
   ])

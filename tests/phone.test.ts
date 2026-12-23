@@ -32,6 +32,10 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
     )
   }
   expect(files.get("crates/opencode-pickers/src/presets/view.rs")).toContain("picker_model_actions()")
+  const picker = files.get("apps/desktop/src/session/composer/pickers/mod.rs")
+  expect(picker).toContain("fn picker_model_presets(&self) -> bool { true }")
+  expect(picker).not.toContain("open_unpaid(")
+  expect(picker).toContain("fn picker_uses_drawer(&self, _: Kind) -> bool { false }")
   expect(files.get("apps/desktop/src/shell/input/keys.rs")).not.toContain("key_sequence::window_key(")
   expect(files.get("features/settings/src/shell.rs")).not.toContain("Page::Notifications, Page::Shortcuts]")
 })
