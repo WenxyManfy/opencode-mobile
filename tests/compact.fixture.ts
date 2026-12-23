@@ -8,6 +8,9 @@ const home = process.env.OCM_TEST_HOME
 if (!home || home !== process.cwd()) throw Error("Isolated test directory required")
 const model = { providerID: "xingchi", id: "local-test" }
 let prompts = 0
+let runningTools = false
+let reads = 0
+const checkpoints: number[] = []
 const provider = {
   package: "@opencode/ai/providers/openai-compatible",
   settings: { baseURL: "https://fixture.invalid/v1", apiKey: "local-placeholder" },
@@ -52,17 +55,30 @@ const host = await OpenCode.create({
 - (none)
 ## Important Context
 - This is an isolated test.`
-    const message = {
-      role: "assistant",
-      content: JSON.stringify(body.messages).includes("## Objective") ? summary : "Local test response",
-    }
+    // The second cycle includes the text of the first checkpoint on every request.
+    const summarizing = JSON.stringify(body.messages).includes("Return only the structured summary")
+    if (summarizing) checkpoints.push(reads)
+    const tool = runningTools && !summarizing && reads < 72
+    const message = tool
+      ? {
+          role: "assistant",
+          tool_calls: [
+            {
+              index: 0,
+              id: `call-${++reads}`,
+              type: "function",
+              function: { name: "read", arguments: JSON.stringify({ path: `part-${reads}.txt` }) },
+            },
+          ],
+        }
+      : { role: "assistant", content: summarizing ? summary : "Local test response" }
     const response = { id: `local-${++prompts}`, created: 1, model: model.id }
     if (!body.stream)
       return Response.json({ ...response, choices: [{ index: 0, message, finish_reason: "stop" }] })
     const chunk = {
       ...response,
       object: "chat.completion.chunk",
-      choices: [{ index: 0, delta: message, finish_reason: "stop" }],
+      choices: [{ index: 0, delta: message, finish_reason: tool ? "tool_calls" : "stop" }],
     }
     return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
       headers: { "Content-Type": "text/event-stream" },
@@ -116,7 +132,38 @@ try {
     )
     const context = await host.sessions.context(query)
     assert.ok(context.filter((message) => message.type === "assistant").length < 70)
+    assert.deepEqual(checkpoints, [0])
     console.log("Local SDK compaction completed at step 70")
+    // Keep working in the same chat. A single prompt spans the next compaction boundary.
+    for (let i = 1; i <= 72; i++) await Bun.write(join(home, `part-${i}.txt`), `local part ${i}`)
+    runningTools = true
+    await host.sessions.prompt({ ...query, text: "Read the parts in order" })
+    await host.experimental.session.wait(query)
+    assert.equal(reads, 72)
+    assert.equal(checkpoints.length, 2)
+    assert.ok(checkpoints[1] === 70 || checkpoints[1] === 71, JSON.stringify(checkpoints))
+    const summaries = await host.message.list({ ...query, type: "compaction" })
+    assert.equal(summaries.data.length, 2)
+    assert.ok(summaries.data.every((m) => m.type === "compaction" && m.status === "completed"))
+    const tail = await host.sessions.context(query)
+    const reply = tail.findLast((m) => m.type === "assistant")
+    assert.ok(
+      reply && reply.content.some((p) => p.type === "text" && p.text === "Local test response"),
+      JSON.stringify({ checkpoints, types: tail.map((m) => m.type), reply }).slice(0, 750),
+    )
+    assert.ok(
+      tail.some(
+        (m) =>
+          m.type === "assistant" &&
+          m.content.some(
+            (p) =>
+              p.type === "tool" &&
+              p.state.status === "completed" &&
+              JSON.stringify(p.state).includes("local part 72"),
+          ),
+      ),
+    )
+    console.log(`Second checkpoint after ${checkpoints[1]} tool calls; execution resumed`)
   } finally {
     monitor.abort()
     await listener

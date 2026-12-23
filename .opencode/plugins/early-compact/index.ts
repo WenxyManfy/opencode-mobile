@@ -24,7 +24,10 @@ export default {
         if (event.type === "session.compaction.started") turns.set(sessionID, "pending")
         if (event.type === "session.compaction.ended") turns.set(sessionID, 0)
         if (event.type === "session.compaction.failed") turns.set(sessionID, "failed")
-        if (event.type === "session.deleted" || event.type === "session.model.selected")
+        if (
+          event.type === "session.deleted" ||
+          (event.type === "session.model.selected" && turns.get(sessionID) !== "pending")
+        )
           turns.delete(sessionID)
         if (event.type !== "session.step.ended") continue
         try {
@@ -39,10 +42,12 @@ export default {
             )
               continue
           }
-          // Seed from the active context when the plugin loads in an existing conversation.
+          // A reopened chat may have used other providers before switching to Xingchi.
           const count =
             last === undefined
-              ? (await ctx.session.context({ sessionID })).filter((m) => m.type === "assistant").length
+              ? (await ctx.session.context({ sessionID })).filter(
+                  (m) => m.type === "assistant" && m.model.providerID === "xingchi" && m.finish !== undefined,
+                ).length
               : last + 1
           if (count < 70) {
             turns.set(sessionID, count)
