@@ -1,7 +1,22 @@
 import { join } from "node:path"
-import { rmSync } from "node:fs"
+import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirs, run, ensure, work, platform, compiler, d8, kotlin } from "./tools"
 import { android } from "./native"
+
+function androidSources() {
+  const sources = join(work, "rune-android")
+  rmSync(sources, { recursive: true, force: true })
+  cpSync(kotlin, sources, { recursive: true })
+  const view = join(sources, "dev/rune/RuneView.kt")
+  const original = readFileSync(view, "utf8")
+  // ContentResolver wraps the descriptor with a reference to the document provider. On
+  // Android 14 detachFd() releases only the inner descriptor. Close the outer wrapper too,
+  // so a provider restart after a save won't take down Desktop. Rust still owns the raw fd.
+  const detach = "return pfd.detachFd()"
+  if (original.split(detach).length !== 2) throw Error("Review RuneView.openDocumentFd for this Rune version")
+  writeFileSync(view, original.replace(detach, "return pfd.use { it.detachFd() }"))
+  return sources
+}
 
 export function dex() {
   const stdlib = join(compiler, "kotlin-stdlib.jar")
@@ -22,7 +37,7 @@ export function dex() {
     "17",
     "-classpath",
     [platform, stdlib].join(process.platform === "win32" ? ";" : ":"),
-    kotlin,
+    androidSources(),
     "android/kotlin",
     "-d",
     host,
