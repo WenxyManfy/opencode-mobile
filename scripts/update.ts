@@ -5,11 +5,12 @@ import {
   writeFileSync,
   rmSync,
   mkdtempSync,
+  readdirSync,
   renameSync,
 } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { root } from "./native"
-import { apk, dirs, run, sha, work } from "./tools"
+import { apk, dirs, run, sha, tools, work } from "./tools"
 import { checkSources, signingCertificate } from "./check"
 import current from "../versions.json"
 
@@ -19,6 +20,35 @@ export function stableTag(input: string) {
   const match = version.exec(input)
   if (!match) throw Error("Expected a stable release tag, e.g. v2.6.7")
   return `v${match[1]}`
+}
+
+// The main checkout stays pinned when the user prepares successive updates. Reuse the largest
+// published Android build number as a floor, including when a newer port was built locally.
+export function incrementManifest(source: string, codes: number[]) {
+  const pattern = /android:versionCode="(\d+)"/
+  const code = Math.max(Number(pattern.exec(source)?.[1]), ...codes)
+  if (!Number.isSafeInteger(code) || code < 1 || code >= 2_100_000_000) throw Error("Invalid versionCode")
+  return source.replace(pattern, `android:versionCode="${code + 1}"`)
+}
+
+function previousCodes(folder: string, next?: string) {
+  const paths = existsSync(apk) ? [apk] : []
+  if (existsSync(folder)) {
+    for (const name of readdirSync(folder)) {
+      if (!name.startsWith("v") || !version.test(name)) continue
+      const path = join(folder, name, basename(apk))
+      if (!existsSync(path)) continue
+      if (next && Bun.semver.order(name.slice(1), next) > 0)
+        throw Error(`Newer build already prepared: ${name}`)
+      paths.push(path)
+    }
+  }
+  return paths.map((path) => {
+    const info = run([join(tools, "aapt"), "dump", "badging", path])
+    const code = /^package: name='dev\.ocmobile\.app\.preview' versionCode='(\d+)'/m.exec(info)?.[1]
+    if (!code) throw Error(`Unexpected Android package: ${path}`)
+    return Number(code)
+  })
 }
 
 export function desktopPins(cargo: string, toolchain: string, manifest: string) {
@@ -107,6 +137,7 @@ async function update() {
   }
   if (run(["git", "status", "--porcelain"]))
     throw Error("Commit the current changes before preparing an update")
+  const codes = previousCodes(updates, rehearsal ? undefined : next)
   const branch = `${rehearsal ? "rehearse" : "update"}-${tag}`
   const base = join(work, "updates")
   dirs(base)
@@ -146,13 +177,7 @@ async function update() {
     writeFileSync(join(cwd, file), JSON.stringify(value, null, 2) + "\n")
   }
   const manifest = "android/AndroidManifest.xml"
-  const old = read(manifest)
-  const updated = old.replace(
-    /android:versionCode="(\d+)"/,
-    (_, num) => `android:versionCode="${Number(num) + 1}"`,
-  )
-  if (old === updated) throw Error("versionCode missing")
-  writeFileSync(join(cwd, manifest), updated)
+  writeFileSync(join(cwd, manifest), incrementManifest(read(manifest), codes))
   step(cwd, [process.execPath, "install", "--ignore-scripts", ...(rehearsal ? ["--frozen-lockfile"] : [])])
   for (const task of ["test", "build", "check"]) step(cwd, [process.execPath, "run", task])
   // Make the new build easy to find without replacing the current preview or merging code.
