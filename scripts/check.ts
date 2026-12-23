@@ -125,17 +125,30 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   const bin = `lib/${android.abi}/libbun.so`
   const search = `lib/${android.abi}/librg.so`
   const app = `lib/${android.abi}/libopencode_mobile.so`
+  const documents = `lib/${android.abi}/libproject_documents.so`
   const script = "assets/server.mjs"
   assert.ok(entries.includes(script) && !entries.includes("assets/runtime.mjs"))
-  run(["jar", "xf", path, app, bin, search, "classes.dex", "assets/versions.json", script], dir)
+  run(["jar", "xf", path, app, bin, search, documents, "classes.dex", "assets/versions.json", script], dir)
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "assets/versions.json"), "utf8")), versions)
   if (compareBundle) {
     assert.equal(await sha(join(dir, script)), await sha(service), "Unexpected server bundle")
     assert.equal(await sha(join(dir, app)), await sha(join(staging, app)), "Unexpected Desktop library")
     assert.equal(await sha(join(dir, search)), await sha(join(staging, search)), "Unexpected ripgrep")
+    assert.equal(
+      await sha(join(dir, documents)),
+      await sha(join(staging, documents)),
+      "Unexpected document adapter",
+    )
   }
   const desktop = readFileSync(join(dir, app))
-  for (const key of ["narrow-view-session", "narrow-tabs-trigger", "composer-dock", "OPENCODE_SERVER_URL"])
+  for (const key of [
+    "narrow-view-session",
+    "narrow-tabs-trigger",
+    "oc-android-popover-outside",
+    "model-presets-search",
+    "composer-dock",
+    "OPENCODE_SERVER_URL",
+  ])
     assert.ok(desktop.includes(key), `Missing Desktop control or service: ${key}`)
   const server = readFileSync(join(dir, script), "utf8")
   assert.ok(server.includes("OCM_READY "))
@@ -151,6 +164,8 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     "Ldev/ocmobile/app/preview/ActivityFactory;",
     "Ldev/ocmobile/app/preview/RestartActivity;",
     "Ldev/ocmobile/app/preview/DesktopActivity;",
+    "Ldev/ocmobile/app/preview/LaunchWordmark;",
+    "Ldev/ocmobile/app/preview/WordmarkPathsKt;",
     "Ldev/ocmobile/app/preview/ProviderKey;",
     "Ldev/ocmobile/app/preview/ProjectDocuments;",
     "Landroid/provider/DocumentsProvider;",
@@ -162,7 +177,7 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     "Ldev/rune/RuneActivity;",
   ])
     assert.ok(dex.includes(cls), cls)
-  for (const file of [bin, app, search]) {
+  for (const file of [bin, app, search, documents]) {
     const elf = run([join(llvm, "llvm-readelf"), "-hlWd", join(dir, file)])
     assert.match(elf, /Machine:\s+AArch64/)
     for (const [, name] of elf.matchAll(/\(NEEDED\)\s+Shared library: \[([^\]]+)\]/g)) {
@@ -177,8 +192,11 @@ export async function verify(path: string, compareBundle = false, folder = "veri
       segments.length && segments.every((l) => Number(l.trim().split(/\s+/).at(-1)) >= 16384),
       `ELF alignment: ${file}`,
     )
-    if (file !== app) assert.match(elf, /\/system\/bin\/linker64/)
+    if (file === bin || file === search) assert.match(elf, /\/system\/bin\/linker64/)
   }
+  const renamed = run([join(llvm, "llvm-nm"), "--dynamic", "--defined-only", join(dir, documents)])
+  assert.match(renamed, /\bJava_dev_ocmobile_app_preview_ProjectDocuments_renameEntry\b/)
+  assert.ok(dex.includes("renameEntry"))
   const exports = run([join(llvm, "llvm-nm"), "--dynamic", "--defined-only", join(dir, app)])
   assert.match(exports, /\bJNI_OnLoad\b/)
   const imports = run([join(llvm, "llvm-readelf"), "--dyn-syms", "-W", join(dir, app)])

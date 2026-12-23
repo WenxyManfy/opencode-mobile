@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+import { root } from "./native"
+
 // Only the disposable Android copy changes. Keep the same Desktop views, actions and translations.
 type Adapt = (path: string, change: (src: string) => string) => void
 
@@ -65,8 +69,7 @@ export function phoneLayout(adapt: Adapt) {
     ['text(t!("dialog.model.unpaid.addMore.title"))', "$&.w_full().wrap()"],
   ])
 
-  // A second panel beside a 160 pt menu can leave only 150 pt for labels and keycaps. Attach
-  // it below the main menu on phones, so all six categories and the original shortcuts remain.
+  // On small screens open submenus below their parent so translated labels can wrap.
   patch("crates/opencode-ui/src/popup/view.rs", [
     [
       "if let Some((o, sub)) = inner::first_standard_sub(shown.menu, shown.subs) {",
@@ -95,4 +98,226 @@ export function phoneLayout(adapt: Adapt) {
       "Act::NewWindow | Act::Minimize | Act::Maximize | Act::FullScreen => false,\n        $&",
     ],
   ])
+
+  // The Android launch surface draws the same wordmark while Bun boots, including on restored
+  // sessions. Skip only the redundant first-run overlay; Desktop still runs onboarding normally.
+  patch("apps/desktop/src/shell/view/splash.rs", [
+    ["fn should_show(s: &App) -> bool {", '$&\n    !cfg!(target_os = "android") &&'],
+  ])
+  patch("features/narrow/src/machine.rs", [
+    [
+      "width < BREAKPOINT || (touch && height",
+      'width < BREAKPOINT || (!cfg!(target_os = "android") && touch && height',
+    ],
+  ])
+  patch("apps/desktop/src/shell/view/titlebar.rs", [
+    [
+      "let trigger = narrow_tabs_trigger(s, p);",
+      `let home = s.home_shown() && !s.settings_open();
+        let nav = row().center_y().no_window_drag()
+            .child(home_button(p, home).size(32.0, 30.0))
+            .child(search_button(p, s.search_label()).size(32.0, 30.0))
+            .child(automations_button(p, *s.route == Route::Automations).size(32.0, 30.0));
+        bar = bar.leading(nav).trailing(new_button(p).size(32.0, 30.0));
+        let trigger = narrow_tabs_trigger(s, p).fill(p.layer2);`,
+    ],
+    ["bar.trailing_padding(if items.is_some() { 8.0 } else { 8.0 + 6.0 })", "bar.trailing_padding(6.0)"],
+  ])
+  const view = (name: string) => readFileSync(join(root, `android/phone/${name}.rs`), "utf8").trimEnd()
+  // Desktop defers menu-only plugins until More opens and later puts them to sleep. Declare
+  // the three tools as visible tabs so their real localized buttons survive both transitions.
+  for (const plugin of ["file", "terminal", "context"]) {
+    patch(`plugins/${plugin}/init.js`, [[/(mobile: \{ title: [^\n]*?, kind: )"menu"/, '$1"tab"']])
+  }
+  patch("plugins/review/init.js", [[`order: 10, kind: "tab"`, `$&, icon: "review"`]])
+  patch("features/plugin-boot/src/later.rs", [
+    [
+      'MOBILE_TAB_BUILTINS: &[&str] = &["review"]',
+      'MOBILE_TAB_BUILTINS: &[&str] = &["review", "file", "terminal", "context"]',
+    ],
+  ])
+  patch("features/narrow/src/session.rs", [
+    ["{Elevate as _, Pal, kit}", "{Pal, kit}"],
+    [".child(location_bar_memo(s, p, id, chrome.hairline))", ""],
+    [
+      "for v in all.iter().filter(|v| v.kind == Kind::Tab) {",
+      "s.location_bar_stamp(id).hash(&mut h);\n    $&",
+    ],
+    [
+      "all.iter().filter(|v| v.kind == Kind::Menu).chain",
+      'all.iter().filter(|v| v.kind == Kind::Menu || matches!(v.id.as_str(), "file:main" | "terminal:main" | "context:main")).chain',
+    ],
+    [/fn location_bar_memo\([^]*?(?=\nfn view\(host:)/, view("session") + "\n"],
+    [".min_h(44.0)", ".min_h(32.0)"],
+    ["const BACK_H_TOUCH: f32 = 44.0;", "const BACK_H_TOUCH: f32 = 32.0;"],
+    [".fill(if p.dark { p.layer1 } else { p.bg_base })\n        .elevate(p.raised)", ".fill(p.layer1)"],
+  ])
+  patch("features/narrow/src/lib.rs", [
+    ["    pub(crate) pull: sheet::Pull,\n", ""],
+    [/    if !open \{\s*narrow\.pull\.clear\([^)]+\);\s*}\n/g, ""],
+  ])
+  patch("features/narrow/src/sheet.rs", [
+    ["Cx, Drag, El, Phase, Tx", "Cx, El, Tx"],
+    [/\/\/\/ Corvu's bottom drawer[^]*?(?=fn dismiss_tabs_dyn)/, ""],
+    [/fn drag_sheet\([^]*/, view("popovers") + "\n"],
+  ])
+  patch("features/narrow/src/tabs.rs", [
+    ["const DRAWER_MT: f32 = 8.0;", "const DRAWER_MT: f32 = 0.0;"],
+    ["const DRAWER_GAP: f32 = 8.0;", "const DRAWER_GAP: f32 = 3.0;"],
+    [/44\.0/g, "34.0"],
+    [/Some\(14\.0\), Some\((pin_end|draft_end)\)/g, "Some(9.0), Some($1)"],
+    ["Some(12.0), Some(34.0)", "Some(7.0), Some(34.0)"],
+    [
+      '.child(text(s.tab_count().to_string()).key("count").font(ROW).color(p.muted));',
+      `.child(text(s.tab_count().to_string()).key("count").font(ROW).color(p.muted))
+        .child(icon(&ic::CHEVRON_DOWN, 12.0).color(p.icon_muted));`,
+    ],
+  ])
+
+  // Use the real desktop model preset menu (search, favorites, recent and effort) and the
+  // anchored menus for agents and speed. The empty-catalog flow still offers integrations.
+  patch("apps/desktop/src/session/composer/pickers/mod.rs", [
+    [
+      /fn picker_uses_drawer\(&self, kind: Kind\) -> bool \{[^]*?\n    }/,
+      "fn picker_uses_drawer(&self, _: Kind) -> bool { false }",
+    ],
+    [
+      /fn picker_model_presets\(&self\) -> bool \{[^]*?\n    }/,
+      `fn picker_model_presets(&self) -> bool {
+        !self.composer_ext.pickers.catalog.models.is_empty()
+    }`,
+    ],
+    [
+      "crate::connect::open_unpaid(self, tx);",
+      "if self.picker_model_presets() { return false; }\n        $&",
+    ],
+    ["crate::tab_hints::picker_numbers(self)", "false"],
+  ])
+  patch("crates/opencode-pickers/src/presets/view.rs", [
+    [/pub\(super\) fn alt_label\(\)[^]*?\n}\n/, ""],
+    [
+      "provider: full.and_then(|name| visible_provider(pk, sel, name)),",
+      'provider: full.filter(|_| rune::memo::layout_size("zoom").is_none_or(|[w, _]| w >= 480.0)).and_then(|name| visible_provider(pk, sel, name)),',
+    ],
+    [
+      "let menu_w = MENU_W.min((win_w - 16.0).max(280.0));",
+      `let [top, right, bottom, left] = opencode_ui::style::safe_area();
+    let menu_w = MENU_W.min((win_w - left - right - 16.0).max(1.0));
+    let win_h = (win_h - top - bottom.max(opencode_ui::style::keyboard_inset())).max(0.0);`,
+    ],
+    ["LIST_MAX_H.min(win_h * 0.5).max(120.0)", "LIST_MAX_H.min(win_h * 0.54).max(64.0)"],
+    [
+      "row().w_full().pt(7.0).px(7.0).center_y().child(input)",
+      `$&.gap(3.0)
+        .children(s.picker_model_actions().into_iter().map(|action| crate::dialog::model_action::<S>(p, action)))`,
+    ],
+  ])
+  patch("crates/opencode-pickers/src/dialog.rs", [
+    ["fn model_action<S: PickerHost>", "pub(crate) fn model_action<S: PickerHost>"],
+  ])
+  patch("crates/opencode-pickers/src/presets/tune.rs", [
+    [/\n +\.help_keys\(vec!\[alt_label\(\).*\)/g, ""],
+    ["SMALL_MED, alt_label, offer_tag", "SMALL_MED, offer_tag"],
+    [".h(24.0)\n        .px(4.0)", ".h(30.0)\n        .px(3.0)"],
+  ])
+  patch("crates/opencode-pickers/src/host.rs", [
+    [
+      "let used = keys::picker_keys(self, ev, tx);",
+      "if was.is_none() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt { return false; }\n        $&",
+    ],
+  ])
+  patch("apps/desktop/src/shell/view/narrow.rs", [
+    [
+      "0..=2 => Agent::Name, 3..=5 => Agent::Icon, _ => Agent::Gone",
+      "0..=4 => Agent::Name, _ => Agent::Icon",
+    ],
+    ["model_whole: k < 4", "model_whole: k < 3"],
+  ])
+
+  // No Desktop command accelerators on Android. Preserve native text edits, IME actions,
+  // terminal input, unmodified menu navigation and the system Back gesture.
+  patch("apps/desktop/src/shell/input/keys.rs", [
+    [
+      /if crate::key_sequence::window_key\(s, ev, tx\) \{\s*return true;\s*}/g,
+      `if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || matches!(ev.key, Key::Command(_)) {
+        return false;
+    }`,
+    ],
+    [/crate::tab_hints::key_down\(s, ev, tx\);/g, ""],
+    [
+      "!is_bare_escape(ev, tx) && !yields_to_layout_text(ev, tx) && crate::shortcuts::run_global(s, ev, tx)",
+      '!cfg!(target_os = "android") && $&',
+    ],
+    ["|| crate::shortcuts::run_window_accelerators(s, ev, tx)", ""],
+  ])
+  patch("apps/desktop/src/shell/view/composer/keys.rs", [
+    [
+      "crate::tab_hints::key_down(self, ev, tx);",
+      "if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || matches!(ev.key, Key::Command(_)) { return false; }",
+    ],
+  ])
+  patch("apps/desktop/src/shell/input/key_sequence.rs", [
+    [
+      "pub(crate) fn field_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {",
+      '$&\n    if cfg!(target_os = "android") { return false; }',
+    ],
+  ])
+  patch("apps/desktop/src/surfaces/terminal/mod.rs", [
+    ["self.settings.terminal_leader_key()", "None"],
+    [
+      "crate::key_sequence::terminal_key(self, ev, tx)",
+      'if cfg!(target_os = "android") { TerminalKeyIntercept::Pass } else { $& }',
+    ],
+  ])
+  patch("apps/desktop/src/shell/input/shortcuts.rs", [
+    [
+      "if with_field_sequence && crate::key_sequence::field_key(s, ev, tx) {",
+      'if cfg!(target_os = "android") { return false; }\n    $&',
+    ],
+  ])
+  patch("crates/opencode-ui/src/keymap/sequence.rs", [
+    [
+      "pub fn label(strokes: &[Chord]) -> String {",
+      '$&\n    if cfg!(target_os = "android") { return String::new(); }',
+    ],
+    [
+      "pub fn caps(strokes: &[Chord]) -> Vec<String> {",
+      '$&\n    if cfg!(target_os = "android") { return Vec::new(); }',
+    ],
+  ])
+  patch("crates/opencode-ui/src/keymap/base.rs", [
+    [
+      "pub fn label(chord: Chord) -> String {",
+      '$&\n    if cfg!(target_os = "android") { return String::new(); }',
+    ],
+    [
+      "pub fn caps(chord: Chord) -> Vec<String> {",
+      '$&\n    if cfg!(target_os = "android") { return Vec::new(); }',
+    ],
+  ])
+  patch("crates/opencode-ui/src/popup/menu.rs", [
+    [
+      /pub fn keycaps\(mut self, caps: Vec<String>\) -> Item \{[^]*?\n    }/,
+      "pub fn keycaps(self, _: Vec<String>) -> Item { self }",
+    ],
+    [
+      /fn shortcut_in\(mut self, keys: String\) -> Item \{[^]*?\n    }/,
+      "fn shortcut_in(self, _: String) -> Item { self }",
+    ],
+  ])
+  patch("crates/opencode-ui/src/keycap.rs", [
+    [
+      "pub fn cap(p: &Pal, label: &str, size: Size, tone: Tone) -> El {",
+      '$&\n    if cfg!(target_os = "android") { return rune::el().size(0.0, 0.0); }',
+    ],
+    [
+      "let mut iter = caps.into_iter();",
+      'if cfg!(target_os = "android") { return rune::el().size(0.0, 0.0); }\n    $&',
+    ],
+  ])
+  patch("features/settings/src/shell.rs", [["Page::Notifications, Page::Shortcuts]", "Page::Notifications]"]])
+  patch("features/settings/src/pages/route.rs", [
+    ['"shortcuts" | "keybinds" => Page::Shortcuts,', '"shortcuts" | "keybinds" => Page::General,'],
+  ])
+  patch("features/settings/src/search/mod.rs", [["append_shortcut_entries(s, &mut out);", ""]])
 }

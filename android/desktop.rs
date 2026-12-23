@@ -5,7 +5,7 @@ use super::{
 use rune::AppSpec;
 
 pub(crate) fn intercepts_back(s: &App) -> bool {
-    !s.kernel.overlays.is_empty()
+    super::keys::covers_input(s)
         || s.settings_open()
         || *s.route != super::Route::Home
         || s.nav.index() > 0
@@ -19,7 +19,8 @@ pub(crate) fn back(s: &mut App, event: rune::BackGestureEvent, tx: &mut rune::Tx
         key: rune::Key::Escape,
         mods: Default::default(),
     };
-    if super::escape::key(s, &esc, tx) {
+    // Match Desktop's dismiss order for menus and model pickers before page navigation.
+    if super::keys::field_overlay_key(s, &esc, tx) || super::escape::key(s, &esc, tx) {
         return true;
     }
     if s.narrow_view() != super::narrow::CONVERSATION
