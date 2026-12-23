@@ -62,15 +62,24 @@ export function desktopPins(cargo: string, toolchain: string, manifest: string) 
   return { rune, rust, bun }
 }
 
+// The public Latest release link works without a token or the GitHub REST API quota. Only
+// accept stable tags for the pinned upstream; the redirect is never used as a download URL.
+export function releaseTag(location: string) {
+  const prefix = `${github}/opencode/releases/tag/`
+  if (!location.startsWith(prefix)) throw Error("Unexpected OpenCode release link")
+  const tag = location.slice(prefix.length)
+  if (stableTag(tag) !== tag) throw Error("Expected a v-prefixed OpenCode release")
+  return tag
+}
+
 async function latest() {
-  const response = await fetch("https://api.github.com/repos/anomalyco/opencode/releases/latest", {
-    headers: { "User-Agent": "opencode-mobile-port" },
+  const response = await fetch(`${github}/opencode/releases/latest`, {
+    method: "HEAD",
+    redirect: "manual",
     signal: AbortSignal.timeout(20_000),
   })
-  if (!response.ok) throw Error(`GitHub: ${response.status}`)
-  const release = (await response.json()) as { tag_name: string; draft: boolean; prerelease: boolean }
-  if (release.draft || release.prerelease) throw Error("Stable releases only")
-  return stableTag(release.tag_name)
+  if (![302, 303, 307].includes(response.status)) throw Error(`GitHub Latest release: ${response.status}`)
+  return releaseTag(response.headers.get("location") ?? "")
 }
 
 function step(cwd: string, args: string[]) {
