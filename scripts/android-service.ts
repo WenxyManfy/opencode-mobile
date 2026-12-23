@@ -125,19 +125,43 @@ async function launch<T>(
     let tail = ""
     for await (const bytes of proc.stderr)
       tail = (tail + decoder.decode(bytes, { stream: true })).slice(-4096)
-    return tail.match(
-      /\b(?:[A-Z][a-zA-Z]*Error|E[A-Z_]{3,}|SIG[A-Z]{3,}|Permission denied|Aborted|Killed|Segmentation fault)\b/,
-    )?.[0]
+    const known = [
+      "Missing application key",
+      "Launcher closed during setup",
+      "Unexpected launcher input",
+      "An isolated application directory is required",
+      "Unexpected transport",
+      "Cannot find module",
+      "Permission denied",
+      "No such file or directory",
+      "No space left on device",
+      "device offline",
+    ]
+    return (
+      known.find((message) => tail.includes(message)) ??
+      tail.match(
+        /\b(?:[A-Z][a-zA-Z]*Error|E[A-Z_]{3,}|SIG[A-Z]{3,}|Aborted|Killed|Segmentation fault)\b/,
+      )?.[0] ??
+      `unclassified stderr: ${tail.length} characters`
+    )
   })()
-  const timeout = 600000 // ARM64 software emulation on x64 can be much slower than a phone.
-  const timer = setTimeout(() => proc.kill(), timeout)
+  const timeout = 600000
+  // Match the emulator budget of MainActivity: software ARM64 cold imports on x64
+  // can exceed the timeout for a single request, especially during compilation.
+  const startup = 1200000
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    proc.kill()
+  }, startup)
   try {
     proc.stdin.write(dataKey)
     await proc.stdin.flush()
     const ready = await readEndpoint(proc.stdout).catch(async (error) => {
       const exit = await proc.exited
       const reason = await failure
-      throw Error(`Android service startup: exit ${exit}${reason ? ` (${reason})` : ""}`, { cause: error })
+      if (timedOut) throw Error(`Android service startup exceeded ${startup / 1000} s`, { cause: error })
+      throw Error(`Android service startup: exit ${exit} (${reason})`, { cause: error })
     })
     clearTimeout(timer)
     const local = adb("forward", "tcp:0", `tcp:${ready.port}`)

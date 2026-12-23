@@ -28,15 +28,27 @@ export async function request(api: Endpoint, path: string, body?: object | strin
 
 export async function events(api: Endpoint) {
   const stop = new AbortController()
-  const res = await fetch(`${api.url}/api/event`, {
-    headers: auth(api),
-    signal: AbortSignal.any([stop.signal, AbortSignal.timeout(api.timeout ?? 30000)]),
-  })
+  // An SSE connection spans every tool round trip. Bound each wait for an expected
+  // event separately, including when the emulator keeps sending unrelated events.
+  async function bounded<T>(stage: string, read: () => Promise<T>) {
+    const timer = setTimeout(() => stop.abort(Error(`Event stream timeout: ${stage}`)), api.timeout ?? 30000)
+    try {
+      return await read()
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  const res = await bounded("connect", () =>
+    fetch(`${api.url}/api/event`, { headers: auth(api), signal: stop.signal }),
+  )
   if (!res.ok || !res.body) throw Error(`event stream ${res.status}`)
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buffered = ""
-  async function next(type: string) {
+  function next(type: string) {
+    return bounded(type, () => readEvent(type))
+  }
+  async function readEvent(type: string) {
     while (true) {
       const end = buffered.indexOf("\n\n")
       if (end < 0) {

@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import { createInterface } from "node:readline"
 import { Readable } from "node:stream"
 import { emulator } from "./emulator"
-import { apk } from "./tools"
+import { apk, sha } from "./tools"
 
 const { command, adb, shell, api, verifyInstalled, capture } = await emulator("app")
 const name = "dev.ocmobile.app.preview"
@@ -85,7 +85,19 @@ else if (slow) {
   try {
     shell("settings", "put", "global", "animator_duration_scale", "10")
     launch()
-    for (let i = 0; i < 4; i++) console.log(`Launch screenshot: ${(await capture(`launch-${i}`)).target}`)
+    // The emulator's clock can run much slower than the host. Space the captures on the
+    // device timeline so we sample the outline, fill and settled mark, even with a fast adb.
+    const uptime = () => Number(shell("cat", "/proc/uptime").split(" ")[0])
+    const start = uptime()
+    const frames = new Set<string>()
+    for (const [i, seconds] of [1.2, 4.5, 8.8, 13.4].entries()) {
+      const delay = start + seconds - uptime()
+      if (delay > 0) shell("sleep", delay.toFixed(2))
+      const { target } = await capture(`launch-${i}`)
+      frames.add(await sha(target))
+      console.log(`Launch screenshot (+${(uptime() - start).toFixed(1)} s): ${target}`)
+    }
+    assert.ok(frames.size >= 2, "All slow-motion launch frames were identical")
   } finally {
     if (scale === "null") shell("settings", "delete", "global", "animator_duration_scale")
     else shell("settings", "put", "global", "animator_duration_scale", scale)
