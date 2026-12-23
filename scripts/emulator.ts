@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { join } from "node:path"
 import { android, sdk } from "./native"
-import { apk, run, sha } from "./tools"
+import { apk, run, sha, work } from "./tools"
 import { checkSources, verify } from "./check"
 
 export async function emulator(mode: "app" | "service" = "service") {
@@ -25,5 +25,21 @@ export async function emulator(mode: "app" | "service" = "service") {
   await verify(apk, false, folder)
   const digest = await sha(apk)
   assert.equal(digest, (await Bun.file(`${apk}.sha256`).text()).split(" ")[0])
-  return { command, adb, shell, serial, api, digest, folder }
+  function verifyInstalled() {
+    const path = shell("cmd", "package", "path", "dev.ocmobile.app.preview").match(
+      /^package:(\/data\/app\/[\w.=/+~-]+\/base\.apk)$/,
+    )?.[1]
+    assert.ok(path, "Install the preview using test:app first")
+    assert.equal(shell("sha256sum", path).split(" ")[0], digest, "Installed APK differs from the build")
+  }
+  async function capture(label: string, dir = work) {
+    const screen = Bun.spawnSync([...command, "exec-out", "screencap", "-p"], { timeout: 180000 })
+    assert.ok(screen.success && screen.stdout.readUInt32BE(0) === 0x89504e47)
+    const target = join(dir, `${serial}-${label}.png`)
+    await Bun.write(target, screen.stdout)
+    const { width, height, format } = await Bun.file(target).image().metadata()
+    assert.ok(width && height && format === "png", "Invalid screenshot")
+    return { target, width, height }
+  }
+  return { command, adb, shell, serial, api, digest, folder, verifyInstalled, capture }
 }

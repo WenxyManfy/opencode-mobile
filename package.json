@@ -11,6 +11,7 @@
     "test": "bun scripts/test.ts",
     "test:android": "bun scripts/android-service.ts",
     "test:app": "bun scripts/android-app.ts",
+    "test:display": "bun scripts/android-display.ts",
     "test:storage": "bun scripts/android-storage.ts",
     "test:upgrade": "bun scripts/upgrade.ts",
     "preview": "bun scripts/host.ts",

@@ -86,12 +86,8 @@ async function build(dir: string) {
 const temp = mkdtempSync(join(work, "storage-"))
 try {
   const test = await build(temp)
-  const { adb, shell, digest } = await emulator("app")
-  const path = shell("cmd", "package", "path", "dev.ocmobile.app.preview").match(
-    /^package:(\/data\/app\/[\w.=/+~-]+\/base\.apk)$/,
-  )?.[1]
-  assert.ok(path, "Install the preview using test:app first")
-  assert.equal(shell("sha256sum", path).split(" ")[0], digest, "Installed APK differs from the build")
+  const { adb, shell, verifyInstalled } = await emulator("app")
+  verifyInstalled()
   assert.equal(shell("pm", "list", "packages", testPackage), "", "Test package already installed")
   assert.match(adb("install", "--no-incremental", "-t", test), /Success/)
   try {

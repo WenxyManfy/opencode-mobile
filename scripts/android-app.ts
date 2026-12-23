@@ -1,37 +1,23 @@
 // Installs the signed preview and checks the launcher, Bun bootstrap and first Rune frame.
 // Use an unlocked, disposable ARM64 emulator. Keeps application data across upgrades.
 import assert from "node:assert/strict"
-import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { Readable } from "node:stream"
 import { emulator } from "./emulator"
-import { apk, work } from "./tools"
+import { apk } from "./tools"
 
-const { command, adb, shell, api, digest, serial } = await emulator("app")
+const { command, adb, shell, api, verifyInstalled, capture } = await emulator("app")
 const name = "dev.ocmobile.app.preview"
 const restore = Bun.argv.includes("--restore")
 const splash = Bun.argv.includes("--splash")
 assert.ok(!restore || !splash, "The foreground restoration test cannot capture a cold launch splash")
-async function capture(label: string) {
-  const screen = Bun.spawnSync([...command, "exec-out", "screencap", "-p"], { timeout: 180000 })
-  assert.ok(screen.success && screen.stdout.readUInt32BE(0) === 0x89504e47)
-  const target = join(work, `${serial}-${label}.png`)
-  await Bun.write(target, screen.stdout)
-  const image = await Bun.file(target).image().metadata()
-  assert.ok(image.width && image.height, "Invalid screenshot")
-  return target
-}
 assert.equal(shell("getprop", "sys.boot_completed"), "1", "Wait for Android to boot")
 if (!restore && !Bun.argv.includes("--installed")) {
   const result = adb("install", "--no-incremental", "-r", apk)
   assert.match(result, /Success/)
   console.log("PackageManager: installed the signed APK")
 }
-const path = shell("cmd", "package", "path", name).match(
-  /^package:(\/data\/app\/[\w.=/+~-]+\/base\.apk)$/,
-)?.[1]
-assert.ok(path, "Missing base APK")
-assert.equal(shell("sha256sum", path).split(" ")[0], digest, "Installed APK differs from the build")
+verifyInstalled()
 // Match a real launcher tap, so Android can bring back the saved task after reclaiming the process.
 function launch() {
   const result = shell(
@@ -58,6 +44,7 @@ if (restore) {
     active.split("\n").some((s) => /ResumedActivity.*dev\.ocmobile\.app\.preview\/\.DesktopActivity/.test(s)),
     "Bring the installed Desktop preview to the foreground first",
   )
+  console.log(`Before process reclamation: ${(await capture("before-restore")).target}`)
 } else {
   if (api >= 33) shell("cmd", "locale", "set-app-locales", name, "--locales", "ru-RU")
   shell("cmd", "activity", "force-stop", name)
@@ -66,7 +53,7 @@ const marker = crypto.randomUUID()
 shell("log", "-p", "i", "-t", "OCMTest", marker)
 if (restore) shell("cmd", "input", "keyevent", "KEYCODE_HOME")
 else launch()
-if (splash) console.log(`Launch screenshot: ${await capture("launch")}`)
+if (splash) console.log(`Launch screenshot: ${(await capture("launch")).target}`)
 const proc = Bun.spawn(
   [
     ...command,
@@ -83,6 +70,7 @@ const proc = Bun.spawn(
     "DEBUG:F",
     "ActivityManager:W",
     "wm_on_stop_called:I",
+    "am_kill:I",
     "am_proc_died:I",
     "wm_restart_activity:I",
     "Rune:I",
@@ -95,6 +83,7 @@ try {
   let frame = false
   let started = false
   let stopped = ""
+  let relaunched = false
   let resumed = false
   for await (const line of createInterface({ input: Readable.from(proc.stdout) })) {
     if (line.includes(marker)) started = true
@@ -120,7 +109,16 @@ try {
       shell("cmd", "activity", "kill", "--user", "current", name)
       continue
     }
-    if (restore && stopped && tag === "am_proc_died" && message.includes(`,${previous},${name},`)) {
+    // API 34 can emit only am_kill for a process reclaimed by ActivityManager. If a device
+    // reports both events, send the launcher intent once. The PID and task token are checked below.
+    if (
+      restore &&
+      stopped &&
+      !relaunched &&
+      (tag === "am_kill" || tag === "am_proc_died") &&
+      message.includes(`,${previous},${name},`)
+    ) {
+      relaunched = true
       console.log("Background process reclaimed; resuming the task from the launcher")
       launch()
       continue
@@ -151,6 +149,10 @@ try {
       break
     }
   }
+  if (restore) {
+    assert.ok(stopped, "Android did not stop the background DesktopActivity")
+    assert.ok(relaunched, "ActivityManager did not reclaim the background application")
+  }
   assert.ok(frame && pid, "No first frame from the installed client")
   if (restore) {
     assert.notEqual(pid, previous)
@@ -159,7 +161,7 @@ try {
   }
   assert.equal(shell("pidof", name), pid)
   assert.ok(shell("dumpsys", "activity", "activities").includes(`${name}/.DesktopActivity`))
-  const target = await capture(restore ? "restored" : "first")
+  const { target } = await capture(restore ? "restored" : "first")
   assert.equal(shell("pidof", name), pid, "Desktop exited after drawing the first frame")
   console.log(`Desktop first frame presented; inspect ${target}`)
 } finally {
