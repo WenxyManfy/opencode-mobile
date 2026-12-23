@@ -1,7 +1,37 @@
 import { join } from "node:path"
 import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirs, run, ensure, work, platform, compiler, d8, kotlin } from "./tools"
-import { android } from "./native"
+import { android, root } from "./native"
+
+// The launch view runs before the native renderer. Compile the same eight outlines directly
+// from the pinned Desktop sources; reject new SVG commands until we can draw them correctly.
+export function wordmark() {
+  const file = join(root, "upstream/opencode/packages/desktop/apps/desktop/src/shell/view/splash.rs")
+  const src = readFileSync(file, "utf8")
+  const paths = src.match(/const WORDMARK_PATHS: \[&str; 8\] = \[([^\]]+)\];/)?.[1].match(/"[^"]+"/g)
+  if (
+    paths?.length !== 8 ||
+    !src.includes("WORDMARK_VIEW_W: f32 = 234.0;") ||
+    !src.includes("WORDMARK_VIEW_H: f32 = 42.0;")
+  )
+    throw Error("Review Desktop wordmark geometry")
+  const letters = paths.map((quoted) => {
+    const path = quoted.slice(1, -1)
+    if (!/^(M\d+ \d+(?:[HV]\d+)+Z)+$/.test(path)) throw Error(`Unsupported wordmark path: ${path}`)
+    let x = 0,
+      y = 0
+    const commands = path.match(/M\d+ \d+|[HV]\d+|Z/g)!.map((cmd) => {
+      if (cmd === "Z") return "close()"
+      const [a, b] = cmd.slice(1).split(" ")
+      if (cmd[0] !== "V") x = Number(a)
+      if (cmd[0] !== "H") y = Number(b ?? a)
+      if (x > 234 || y > 42) throw Error("Wordmark exceeds its view box")
+      return `${cmd[0] === "M" ? "moveTo" : "lineTo"}(${x}f, ${y}f)`
+    })
+    return `Path().apply { ${commands.join("; ")} }`
+  })
+  return `package dev.ocmobile.app.preview\nimport android.graphics.Path\ninternal fun wordmarkPaths() = arrayOf(\n${letters.join(",\n")}\n)\n`
+}
 
 function androidSources() {
   const sources = join(work, "rune-android")
@@ -15,6 +45,7 @@ function androidSources() {
   const detach = "return pfd.detachFd()"
   if (original.split(detach).length !== 2) throw Error("Review RuneView.openDocumentFd for this Rune version")
   writeFileSync(view, original.replace(detach, "return pfd.use { it.detachFd() }"))
+  writeFileSync(join(sources, "WordmarkPaths.kt"), wordmark())
   return sources
 }
 

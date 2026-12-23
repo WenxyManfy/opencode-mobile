@@ -10,9 +10,13 @@ const { command, adb, shell, api, verifyInstalled, capture } = await emulator("a
 const name = "dev.ocmobile.app.preview"
 const restore = Bun.argv.includes("--restore")
 const splash = Bun.argv.includes("--splash")
+const warm = Bun.argv.includes("--warm")
+const slow = Bun.argv.includes("--slow-motion")
+assert.ok(!slow || splash, "Use --slow-motion with --splash")
+assert.ok(!warm || !(restore || splash), "Use --warm by itself")
 assert.ok(!restore || !splash, "The foreground restoration test cannot capture a cold launch splash")
 assert.equal(shell("getprop", "sys.boot_completed"), "1", "Wait for Android to boot")
-if (!restore && !Bun.argv.includes("--installed")) {
+if (!warm && !restore && !Bun.argv.includes("--installed")) {
   const result = adb("install", "--no-incremental", "-r", apk)
   assert.match(result, /Success/)
   console.log("PackageManager: installed the signed APK")
@@ -24,7 +28,7 @@ function launch() {
     "cmd",
     "activity",
     "start-activity",
-    ...(splash ? ["-W"] : []),
+    ...(splash || warm ? ["-W"] : []),
     "-a",
     "android.intent.action.MAIN",
     "-c",
@@ -36,7 +40,31 @@ function launch() {
   )
   assert.match(result, /Starting: Intent/)
 }
-const previous = restore ? shell("pidof", name) : ""
+const previous = restore || warm ? shell("pidof", name) : ""
+if (warm) {
+  assert.match(previous, /^\d+$/)
+  const marker = crypto.randomUUID()
+  const foreground = () =>
+    /ResumedActivity.*dev\.ocmobile\.app\.preview\/\.DesktopActivity/.test(
+      shell("dumpsys", "activity", "activities"),
+    )
+  assert.ok(foreground())
+  const before = await capture("before-warm")
+  shell("log", "-p", "i", "-t", "OCMTest", marker)
+  shell("cmd", "input", "keyevent", "KEYCODE_HOME")
+  assert.ok(!foreground())
+  launch()
+  assert.ok(foreground())
+  const after = await capture("warm")
+  const log = adb("logcat", "-d", "-v", "brief", "-s", "OCMTest:I", "OpenCode:I")
+  assert.ok(log.includes(marker))
+  assert.doesNotMatch(log.split(marker).at(-1)!, /Cold launch wordmark|Local service ready|Startup:/)
+  assert.equal(shell("pidof", name), previous)
+  console.log(
+    `Warm return to Desktop with the same process and no new splash: ${before.target}, ${after.target}`,
+  )
+  process.exit(0)
+}
 if (restore) {
   assert.match(previous, /^\d+$/)
   const active = shell("dumpsys", "activity", "activities")
@@ -52,8 +80,20 @@ if (restore) {
 const marker = crypto.randomUUID()
 shell("log", "-p", "i", "-t", "OCMTest", marker)
 if (restore) shell("cmd", "input", "keyevent", "KEYCODE_HOME")
-else launch()
-if (splash) console.log(`Launch screenshot: ${(await capture("launch")).target}`)
+else if (slow) {
+  const scale = shell("settings", "get", "global", "animator_duration_scale")
+  try {
+    shell("settings", "put", "global", "animator_duration_scale", "10")
+    launch()
+    for (let i = 0; i < 4; i++) console.log(`Launch screenshot: ${(await capture(`launch-${i}`)).target}`)
+  } finally {
+    if (scale === "null") shell("settings", "delete", "global", "animator_duration_scale")
+    else shell("settings", "put", "global", "animator_duration_scale", scale)
+  }
+} else {
+  launch()
+  if (splash) console.log(`Launch screenshot: ${(await capture("launch")).target}`)
+}
 const proc = Bun.spawn(
   [
     ...command,
@@ -85,7 +125,10 @@ try {
   let stopped = ""
   let relaunched = false
   let resumed = false
-  for await (const line of createInterface({ input: Readable.from(proc.stdout) })) {
+  const wordmarks: string[] = []
+  for await (const line of createInterface({
+    input: Readable.from(proc.stdout),
+  })) {
     if (line.includes(marker)) started = true
     if (!started) continue
     if (
@@ -97,6 +140,7 @@ try {
     const match = /^[IEWF]\/([\w.]+)\s*\(\s*(\d+)\): (.*)$/.exec(line)
     if (!match) continue
     const [, tag, processID, message] = match
+    if (tag === "OpenCode" && message === "Cold launch wordmark") wordmarks.push(processID)
     if (
       restore &&
       processID === previous &&
@@ -154,6 +198,7 @@ try {
     assert.ok(relaunched, "ActivityManager did not reclaim the background application")
   }
   assert.ok(frame && pid, "No first frame from the installed client")
+  assert.deepEqual(wordmarks, [pid], "Expected exactly one cold launch wordmark before the first frame")
   if (restore) {
     assert.notEqual(pid, previous)
     assert.ok(resumed, "Android launched a new task instead of restoring DesktopActivity")

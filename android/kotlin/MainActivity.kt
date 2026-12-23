@@ -15,7 +15,6 @@ import android.system.Os
 import android.util.Log
 import android.view.Window
 import dev.rune.RuneActivity
-import dev.rune.RuneSplash
 import java.io.File
 import kotlin.concurrent.thread
 
@@ -100,12 +99,10 @@ private object Core {
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // RuneSplash takes its label colour from uiMode and its background from the window theme.
         requestWindowFeature(Window.FEATURE_NO_TITLE)
-        // Use Rune's built-in launch banner only while the local service starts.
+        window.setDecorFitsSystemWindows(false)
         if (!Core.running()) {
-            val meta = Bundle().apply { putString(RuneActivity.META_SPLASH, RuneSplash.VALUE_BANNER) }
-            RuneSplash.createFromMetaData(this, meta)?.let { setContentView(it) }
+            setContentView(LaunchWordmark.begin(this))
         }
         boot()
     }
@@ -116,7 +113,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (started) {
-                    startActivity(Intent(this, DesktopActivity::class.java))
+                    startActivity(Intent(this, DesktopActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION))
                     finish()
                 } else {
                     getSharedPreferences("service",0).edit().remove("port").apply()
@@ -149,10 +146,15 @@ class RestartActivity : Activity() {
 class DesktopActivity : RuneActivity() {
     private var densityDpi = 0
 
+    override fun createSplashView(): android.view.View? = LaunchWordmark.resume(this)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         densityDpi = resources.configuration.densityDpi
-        runeView.onFirstFrame = { Log.i("OpenCode", "Desktop first frame presented") }
+        runeView.onFirstFrame = {
+            LaunchWordmark.finish()
+            Log.i("OpenCode", "Desktop first frame presented")
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
