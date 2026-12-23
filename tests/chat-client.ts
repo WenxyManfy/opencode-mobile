@@ -155,6 +155,8 @@ export async function importCheck(api: Endpoint, id: string, directory: string) 
   if (imported.data.id !== copy) throw Error("Missing imported session")
   const result = await (await request(api, `session/${imported.data.id}/message`)).text()
   if (!result.includes("Ответ получен")) throw Error("Missing imported history")
+  await contextChecks(api, imported.data.id)
+  return imported.data.id
 }
 
 export async function terminal(api: Endpoint, pty: string, commands: string) {

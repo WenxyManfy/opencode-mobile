@@ -28,6 +28,7 @@ test("bundled server: live chat, SSE, permissions, files, restart and Desktop", 
     const key = randomBytes(32)
     const api = await launch(home, 0, true, key)
     let id: string
+    let imported: string
     try {
       const stream = await events(api)
       try {
@@ -75,7 +76,7 @@ test("bundled server: live chat, SSE, permissions, files, restart and Desktop", 
         )
         expect(await (await request(api, `fs/list?${location}&path=src`)).text()).toContain("Тест.txt")
         if (Bun.which("rg")) await searchChecks(api, id)
-        await importCheck(api, id, directory)
+        imported = await importCheck(api, id, directory)
       } finally {
         stream.close()
       }
@@ -154,6 +155,15 @@ test("bundled server: live chat, SSE, permissions, files, restart and Desktop", 
       }
     } finally {
       await restarted.close()
+    }
+    // The installed app can reopen imported chats long after their provider was removed.
+    rmSync(join(home, "config/opencode.json"))
+    const offline = await launch(home, 0, true, key)
+    try {
+      await contextChecks(offline, id)
+      await contextChecks(offline, imported)
+    } finally {
+      await offline.close()
     }
   } finally {
     rmSync(home, { recursive: true, force: true, maxRetries: 3 })

@@ -97,7 +97,7 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
   await searchChecks(api, id)
   console.log("Android ripgrep: agent glob, grep and read passed")
   await importCheck(api, id, directory)
-  console.log("Desktop session export and import payload passed")
+  console.log("Desktop session export, import and imported session context passed")
   return id
 }
 
