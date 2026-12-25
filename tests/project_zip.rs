@@ -30,6 +30,17 @@ fn main() {
         "export const answer = 42\n"
     );
     assert!(root.join("src/app.ts").is_file());
+    let exported = import_file("git.zip", "demo.zip").unwrap();
+    assert_eq!(exported, projects.join("demo/demo-main"));
+    assert_eq!(
+        fs::read_to_string(exported.join(".gitignore")).unwrap(),
+        "dist/\n"
+    );
+    assert_eq!(
+        fs::read_to_string(exported.join("Код.ts")).unwrap(),
+        "export const привет = 1\n"
+    );
+    assert_eq!(import_file("link.zip", "alias.zip"), Err(Error::Format));
     assert_eq!(
         import_file("metadata.zip", "repo.zip"),
         Err(Error::Metadata)
@@ -43,8 +54,8 @@ fn main() {
         import(projects, "big.zip", &mut std::io::repeat(0)),
         Err(Error::Size)
     );
-    assert_eq!(fs::read_dir(projects).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(projects).unwrap().count(), 4);
     println!(
-        "Desktop ZIP: flat and wrapped sources, UTF-8, duplicate import, metadata, CRC and size limits passed"
+        "Desktop ZIP: Git export, UTF-8, flat and wrapped sources, duplicate import, symlinks, metadata, CRC and size limits passed"
     );
 }

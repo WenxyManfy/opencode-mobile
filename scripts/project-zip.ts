@@ -54,6 +54,32 @@ try {
   run(["jar", "cfM", "tree.zip", "demo-main"], dir)
   run(["jar", "cfM0", "flat.zip", "main.ts", "src"], dir)
   run(["jar", "cfM", "metadata.zip", "nested"], dir)
+  // A real Git export has its own timestamps, file modes and archive comment. Keep dotfiles,
+  // reject links. Build the second tree in the index so Windows needs no symlink privilege.
+  const repo = join(dir, "export")
+  dirs(repo)
+  const git = (...args: string[]) => {
+    const p = Bun.spawnSync(["git", ...args], {
+      cwd: repo,
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HOME: dir,
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+    })
+    assert.ok(p.success, p.stderr.toString())
+    return p.stdout.toString().trim()
+  }
+  git("init", "--template=", "-b", "main")
+  await Bun.write(join(repo, ".gitignore"), "dist/\n")
+  await Bun.write(join(repo, "Код.ts"), "export const привет = 1\n")
+  git("add", "--", ".gitignore", "Код.ts")
+  git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-m", "export")
+  git("archive", "--prefix=demo-main/", "--format=zip", "--output=../git.zip", "HEAD")
+  await Bun.write(join(repo, "target"), "Код.ts")
+  git("update-index", "--add", "--cacheinfo", `120000,${git("hash-object", "-w", "target")},alias`)
+  git("archive", "--format=zip", "--output=../link.zip", git("write-tree"))
   const broken = Buffer.from(await Bun.file(join(dir, "flat.zip")).arrayBuffer())
   const pos = broken.indexOf("answer = 42")
   assert.ok(pos > 0)
@@ -69,7 +95,18 @@ try {
     const remote = adb("shell", "mktemp", "-d", "/data/local/tmp/ocm.XXXXXXXXXX")
     assert.match(remote, /^\/data\/local\/tmp\/ocm\.[a-zA-Z0-9]+$/)
     try {
-      adb("push", "-Z", exe, "tree.zip", "flat.zip", "metadata.zip", "bad.zip", `${remote}/`)
+      adb(
+        "push",
+        "-Z",
+        exe,
+        "tree.zip",
+        "flat.zip",
+        "metadata.zip",
+        "bad.zip",
+        "git.zip",
+        "link.zip",
+        `${remote}/`,
+      )
       adb("shell", "chmod", "700", `${remote}/${exe}`)
       console.log(adb("shell", `cd ${remote} && exec ./${exe}`))
     } finally {
