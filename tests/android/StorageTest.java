@@ -224,6 +224,9 @@ public final class StorageTest extends Instrumentation {
             Path temp = Files.createTempDirectory(app.getCacheDir().toPath(), "ocm-check-").toRealPath();
             try {
                 credentials(app, temp);
+                int elapsed = Integer.parseInt(new String(Files.readAllBytes(temp.resolve("git-init-ms")), UTF_8));
+                require(elapsed >= 0);
+                report.putInt("git_init_ms", elapsed);
                 report.putString("keystore", "verified");
                 report.putString("git", "verified");
             } finally {

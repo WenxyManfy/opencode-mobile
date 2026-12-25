@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { launch } from "../scripts/service"
 import { scratch } from "../scripts/tools"
-import { checkCatalog, events, request } from "./chat-client"
+import { auth, checkCatalog, events, request } from "./chat-client"
 import { vcsCheck } from "./vcs-client"
 
 test("Desktop VCS: init, branches, UTF-8 diff, restore, local push and clone", async () => {
@@ -43,6 +43,17 @@ test("Review: reading a folder leaves it alone; explicit init shows existing fil
         expect(diff).toHaveLength(1)
         expect(diff[0].file).toBe("Android.txt")
         expect(diff[0].patch).toContain("+Привет из Android")
+        // Another client that had the same empty state open now sees a conflict.
+        // A fresh read of this location confirms Git without another write.
+        const conflict = await fetch(`${api.url}/api/vcs/init?${query}`, {
+          method: "POST",
+          headers: { ...auth(api), "content-type": "application/json" },
+          body: "{}",
+          signal: AbortSignal.timeout(18000),
+        })
+        expect(conflict.status).toBe(409)
+        await conflict.arrayBuffer()
+        expect((await (await request(api, `vcs?${query}`)).json()).data.provider).toBe("git")
         expect(await Bun.file(file).text()).toBe(text)
       } finally {
         stream.close()

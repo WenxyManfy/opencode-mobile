@@ -48,9 +48,10 @@ try {
     } finally {
       stream.close()
     }
-    await vcsCheck(api, process.env.OCM_HOME!, (n) => {
+    const initMs = await vcsCheck(api, process.env.OCM_HOME!, (n) => {
       stage = n
     })
+    await Bun.write("../git-init-ms", String(initMs))
   }
   stage = 16
   assert.ok((await (await request(api, "credential")).text()).includes("local-test-key"))

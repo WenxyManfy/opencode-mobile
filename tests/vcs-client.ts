@@ -39,15 +39,20 @@ export async function vcsCheck(api: Endpoint, home: string, stage: (n: number) =
   stage(21)
   assert.match(git("--version"), /^git version /)
   await ready()
-  assert.ok(!(await Bun.file(join(directory, ".git", "HEAD")).exists()))
-  stage(22)
-  assert.equal((await request(api, `vcs/init?${query}`, undefined, "POST")).status, 204)
-  assert.ok(await Bun.file(join(directory, ".git", "HEAD")).exists())
-  stage(23)
   const file = "Тест.txt"
   const path = join(directory, file)
   const original = "Первая строка\n"
   await Bun.write(path, original)
+  assert.deepEqual(await read("/diff", "&mode=working&untracked=folders"), [])
+  assert.ok(!(await Bun.file(join(directory, ".git", "HEAD")).exists()))
+  stage(22)
+  // Desktop's native transport sends {} for a POST with no explicit payload.
+  const start = performance.now()
+  assert.equal((await request(api, `vcs/init?${query}`, {})).status, 204)
+  const initMs = Math.round(performance.now() - start)
+  assert.ok(await Bun.file(join(directory, ".git", "HEAD")).exists())
+  stage(23)
+  assert.equal(await Bun.file(path).text(), original)
   git("add", "--", file)
   git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-m", "start")
   git("branch", "-M", "main")
@@ -86,4 +91,5 @@ export async function vcsCheck(api: Endpoint, home: string, stage: (n: number) =
   git("clone", "--no-local", mirror, clone)
   assert.equal(git("-C", clone, "rev-parse", "HEAD"), git("rev-parse", "HEAD"))
   assert.equal(await Bun.file(join(clone, file)).text(), original)
+  return initMs
 }
