@@ -32,6 +32,8 @@ type Client = {
   onEnd: () => void
 }
 const historyLimit = 256 * 1024
+const liveLimit = 16
+const finishedLimit = 16
 const fault = (message: string, kind = "request") => Object.assign(Error(message), { kind })
 
 // Adapter for the non-persistent /api/pty endpoints. Bun includes its own PTY implementation;
@@ -39,7 +41,13 @@ const fault = (message: string, kind = "request") => Object.assign(Error(message
 export function spawn(
   file: string,
   args: string[],
-  opts: { name: string; cols?: number; rows?: number; cwd?: string; env?: Record<string, string> },
+  opts: {
+    name: string
+    cols?: number
+    rows?: number
+    cwd?: string
+    env?: Record<string, string>
+  },
 ) {
   const dataHandlers = new Set<(s: string) => void>()
   const exitHandlers = new Set<(e: { exitCode: number }) => void>()
@@ -85,7 +93,16 @@ export function spawn(
   }
 }
 
-function open(input: Input, id: number) {
+// Only the text projection is trimmed. Ghostty and reconnecting clients still get the original
+// bytes and offsets. Inspect the full retained stream so a reset can span two callbacks.
+export function terminalRows(output: string, rows: number) {
+  const reset = /\x1bc|(?:\x1b\[|\x9b)2J/g
+  let start = 0
+  while (reset.exec(output)) start = reset.lastIndex
+  return Bun.stripANSI(output.slice(start)).split(/\r?\n/).slice(-rows)
+}
+
+function open(input: Input, id: number, onExit: (id: number) => void) {
   const windows = process.platform === "win32"
   const system = process.env.SystemRoot ?? "C:\\Windows"
   const defaultShell = windows
@@ -104,7 +121,13 @@ function open(input: Input, id: number) {
     PATH: process.env.PATH,
     TMPDIR: process.env.TMPDIR ?? home,
     ...(windows
-      ? { USERPROFILE: home, SystemRoot: system, TMP: home, TEMP: home, COMSPEC: defaultShell }
+      ? {
+          USERPROFILE: home,
+          SystemRoot: system,
+          TMP: home,
+          TEMP: home,
+          COMSPEC: defaultShell,
+        }
       : { ANDROID_ROOT: "/system", ANDROID_DATA: "/data" }),
     // Android's /system/etc/mkshrc forces the full private path into the prompt. On a phone
     // it wraps over the command. Let mksh expand the working directory's name on each prompt.
@@ -144,8 +167,19 @@ function open(input: Input, id: number) {
       ...size,
     },
   }
+  function detach(c: Client) {
+    clients.delete(c)
+    if (controller === c.attachmentID) controller = undefined
+  }
   const emit = (event: object) => {
-    for (const c of clients) c.onEvent(event)
+    for (const c of clients) {
+      try {
+        c.onEvent(event)
+      } catch {
+        // A disconnected WebSocket must not interrupt delivery to the remaining clients.
+        detach(c)
+      }
+    }
   }
   const replay = (start: number) => {
     const count = info.output_tail - start
@@ -176,15 +210,26 @@ function open(input: Input, id: number) {
   info.pid = proc.pid
   void proc.exited.then((code) => {
     info.lifecycle = { status: "exited", exit_code: code }
+    onExit(id)
     emit({ type: "exited", exitCode: code, finalOffset: info.output_tail })
-    for (const c of clients) c.onEnd()
+    for (const c of clients) {
+      try {
+        c.onEnd()
+      } catch {
+        // The connection may already have closed.
+      }
+    }
     clients.clear()
     if (!proc.terminal?.closed) proc.terminal?.close()
   })
   function claim(id: string) {
     if (id === controller) return
     controller = id
-    emit({ type: "controller_changed", attachmentID: id, generation: ++generation })
+    emit({
+      type: "controller_changed",
+      attachmentID: id,
+      generation: ++generation,
+    })
   }
   return {
     info,
@@ -195,9 +240,7 @@ function open(input: Input, id: number) {
       if (cmd.op === "snapshot" || cmd.op === "read_rows") {
         const checkpoint = replay(info.output_head)
         // The native Ghostty renderer consumes the VT stream. Plain text is for terminal/read.
-        const lines = Bun.stripANSI(checkpoint.toString("utf8"))
-          .split(/\r?\n/)
-          .slice(-(cmd.rows ?? info.pty.rows))
+        const lines = terminalRows(checkpoint.toString("utf8"), cmd.rows ?? info.pty.rows)
         const cursor = {
           cursor_x: Bun.stringWidth(lines.at(-1) ?? "") % info.pty.cols,
           cursor_y: Math.min(info.pty.rows, lines.length) - 1,
@@ -252,22 +295,28 @@ function open(input: Input, id: number) {
           data: replay(start),
         },
         activate() {
-          clients.add(c)
-          if (info.output_tail > end)
+          // The history may have wrapped since subscribe() returned. Keep the
+          // absolute offsets consistent with the bytes that still fit in the ring.
+          if (info.output_tail > end) {
+            const retained = Math.max(end, info.output_head)
             c.onEvent({
               type: "output",
-              start: end,
+              start: retained,
               end: info.output_tail,
-              data: replay(Math.max(end, info.output_head)),
+              data: replay(retained),
             })
-          if (info.lifecycle.status === "exited") {
-            c.onEvent({ type: "exited", exitCode: info.lifecycle.exit_code, finalOffset: info.output_tail })
-            c.onEnd()
           }
+          if (info.lifecycle.status === "exited") {
+            c.onEvent({
+              type: "exited",
+              exitCode: info.lifecycle.exit_code,
+              finalOffset: info.output_tail,
+            })
+            c.onEnd()
+          } else clients.add(c)
         },
         detach() {
-          clients.delete(c)
-          if (controller === c.attachmentID) controller = undefined
+          detach(c)
         },
       }
     },
@@ -276,6 +325,15 @@ function open(input: Input, id: number) {
 
 export const mobileTransport = Effect.fnUntraced(function* () {
   const terminals = new Map<number, ReturnType<typeof open>>()
+  const finished = new Set<number>()
+  function onExit(id: number) {
+    if (!terminals.has(id)) return // explicitly removed or shut down
+    finished.add(id)
+    if (finished.size <= finishedLimit) return
+    const oldest = finished.values().next().value!
+    finished.delete(oldest)
+    terminals.delete(oldest)
+  }
   let next = 1
   function find(id: number) {
     const term = terminals.get(id)
@@ -285,6 +343,7 @@ export const mobileTransport = Effect.fnUntraced(function* () {
   const shutdown = Effect.sync(() => {
     for (const t of terminals.values()) t.stop()
     terminals.clear()
+    finished.clear()
     return { type: "ok" }
   })
   yield* Effect.addFinalizer(() => shutdown)
@@ -297,8 +356,8 @@ export const mobileTransport = Effect.fnUntraced(function* () {
             processes: input.mode === "pipe" ? [] : Array.from(terminals.values(), (t) => t.info),
           }
         if (input.op === "create_pty") {
-          if (terminals.size >= 16) throw fault("Terminal limit reached")
-          const term = open(input, next++)
+          if (terminals.size - finished.size >= liveLimit) throw fault("Terminal limit reached")
+          const term = open(input, next++, onExit)
           terminals.set(term.info.id, term)
           return { type: "created", process: term.info }
         }
@@ -308,6 +367,7 @@ export const mobileTransport = Effect.fnUntraced(function* () {
         if (input.op === "get") return { type: "process", process: term.info }
         if (input.op === "terminate") {
           terminals.delete(input.id)
+          finished.delete(input.id)
           term.stop()
           return { type: "ok" }
         }

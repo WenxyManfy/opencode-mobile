@@ -51,14 +51,21 @@ const start = (listen: number) =>
       content: JSON.stringify({
         permissions: [
           { action: "*", resource: "*", effect: "ask" },
-          ...["read", "glob", "grep"].map((action) => ({ action, resource: "*", effect: "allow" })),
+          ...["read", "glob", "grep"].map((action) => ({
+            action,
+            resource: "*",
+            effect: "allow",
+          })),
           { action: "external_directory", resource: "*", effect: "ask" },
         ],
       }),
     },
-    instructions: { claude: false },
+    // Only text discovery uses CLAUDE.md as a fallback. Executable project config stays off.
+    instructions: { claude: true },
     models: { fetch: false },
-    fs: { filewatcher: false, fff: false },
+    // Desktop subscribes to opened files. Config roots use non-recursive entry watches
+    // in the mobile bundle; no desktop native watcher or full checkout scan is needed.
+    fs: { filewatcher: true, fff: false },
   })
 await Effect.runPromise(
   Effect.scoped(

@@ -12,6 +12,7 @@ export const config = JSON.stringify({
   providers: {
     xingchi: checkpointProvider,
     "xingchi-2": checkpointProvider,
+    "xingchi-3": checkpointProvider,
     mobile: {
       name: "Local test",
       package: "@opencode/ai/providers/openai-compatible",
@@ -25,12 +26,21 @@ export type Endpoint = { url: string; password: string; timeout?: number }
 export const auth = (api: Endpoint) => ({ authorization: `Basic ${btoa(`opencode:${api.password}`)}` })
 export async function request(api: Endpoint, path: string, body?: object | string, method?: string) {
   const bytes = typeof body === "string"
+  const verb = method ?? (body === undefined ? "GET" : "POST")
+  const route = `${verb} ${path.split("?")[0].replace(/(?:ses|per|pty)_[\w-]+/g, ":id")}`
+  const start = Date.now()
   const res = await fetch(`${api.url}/api/${path}`, {
     headers: { ...auth(api), "content-type": bytes ? "application/octet-stream" : "application/json" },
-    method: method ?? (body === undefined ? "GET" : "POST"),
+    method: verb,
     body: bytes ? body : JSON.stringify(body),
+    // The ARM64 emulator can take longer than the host's socket idle timer. Use
+    // one deadline per request so a slow response has a single, known bound.
+    timeout: false,
     signal: AbortSignal.timeout(api.timeout ?? 18000),
+  }).catch((cause) => {
+    throw Error(`${route} failed after ${Date.now() - start} ms`, { cause })
   })
+  if (Date.now() - start >= 15000) console.log(`Slow request: ${route} ${Date.now() - start} ms`)
   if (!res.ok) throw Error(`${path}: ${res.status} ${(await res.text()).slice(0, 200)}`)
   return res
 }
@@ -40,15 +50,18 @@ export async function events(api: Endpoint) {
   // An SSE connection spans every tool round trip. Bound each wait for an expected
   // event separately, including when the emulator keeps sending unrelated events.
   async function bounded<T>(stage: string, read: () => Promise<T>) {
+    const start = Date.now()
     const timer = setTimeout(() => stop.abort(Error(`Event stream timeout: ${stage}`)), api.timeout ?? 30000)
     try {
       return await read()
+    } catch (cause) {
+      throw Error(`Event stream: ${stage} failed after ${Date.now() - start} ms`, { cause })
     } finally {
       clearTimeout(timer)
     }
   }
   const res = await bounded("connect", () =>
-    fetch(`${api.url}/api/event`, { headers: auth(api), signal: stop.signal }),
+    fetch(`${api.url}/api/event`, { headers: auth(api), timeout: false, signal: stop.signal }),
   )
   if (!res.ok || !res.body) throw Error(`event stream ${res.status}`)
   const reader = res.body.getReader()
@@ -70,7 +83,15 @@ export async function events(api: Endpoint) {
       buffered = buffered.slice(end + 2)
       if (!frame.startsWith("data: ")) continue
       const event = JSON.parse(frame.slice(6))
-      if (event.type === type) return event.data as { id: string; delta: string }
+      if (event.type === type)
+        return event.data as {
+          id: string
+          delta: string
+          file?: string
+          event?: string
+          sessionID?: string
+          revert?: { messageID: string; files?: { file: string }[] }
+        }
       if (type === "permission.asked" && event.type === "session.execution.succeeded")
         throw Error("Model finished without asking for permission")
       if (event.type === "session.execution.failed")
@@ -104,6 +125,27 @@ export async function permissionChecks(
     await (await request(api, `experimental/session/${id}/wait`, {})).arrayBuffer()
     inspect(file, task === "deny" ? undefined : task === "shell" ? "agent-check" : "OpenCode")
     await stream.next(task === "deny" ? "session.execution.interrupted" : "session.execution.succeeded")
+    if (task === "allow") {
+      // This fresh Workspace has no Git. A successful history rewind must not be
+      // presented as a file restore: the approved new file still exists on disk.
+      const route = `session/${id}`
+      const list = (await (await request(api, `${route}/message?order=asc`)).json()).data
+      const message = list.findLast((m: { type: string }) => m.type === "user")
+      assert.ok(message?.id && message.text === "save-allow")
+      const undo = (await (await request(api, `${route}/revert/stage`, { messageID: message.id })).json())
+        .data
+      assert.equal(undo.messageID, message.id)
+      assert.deepEqual(undo.files, [])
+      const event = await stream.next("session.revert.staged")
+      assert.equal(event.sessionID, id)
+      assert.equal(event.revert?.messageID, message.id)
+      assert.deepEqual(event.revert?.files, [])
+      inspect(file, "OpenCode")
+      await (await request(api, `${route}/revert`, undefined, "DELETE")).arrayBuffer()
+      assert.equal((await stream.next("session.revert.cleared")).sessionID, id)
+      inspect(file, "OpenCode")
+      console.log("No Git: rewind reported zero files and the approved write remained on disk")
+    }
   }
 }
 
@@ -251,7 +293,7 @@ export async function checkRestoredCompaction(api: Endpoint, directory: string, 
   )
 }
 
-export async function terminal(api: Endpoint, pty: string, commands: string) {
+export async function terminal(api: Endpoint, pty: string, commands: string, expected = "verified-pty") {
   const response = await fetch(`${api.url}/api/${pty}/connect-token`, {
     method: "POST",
     headers: { ...auth(api), "content-type": "application/json", "x-opencode-ticket": "1" },
@@ -282,11 +324,12 @@ export async function terminal(api: Endpoint, pty: string, commands: string) {
         socket.send(Buffer.concat([Buffer.from([1, 0, 70, 0, 24]), Buffer.from(commands)]))
     } else {
       seen += new TextDecoder().decode(e.data)
-      if (seen.includes("verified-pty")) done.resolve()
+      if (seen.includes(expected)) done.resolve()
     }
   }
   try {
     await done.promise
+    return seen
   } finally {
     clearTimeout(timeout)
     socket.close()

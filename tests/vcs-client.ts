@@ -91,5 +91,23 @@ export async function vcsCheck(api: Endpoint, home: string, stage: (n: number) =
   git("clone", "--no-local", mirror, clone)
   assert.equal(git("-C", clone, "rev-parse", "HEAD"), git("rev-parse", "HEAD"))
   assert.equal(await Bun.file(join(clone, file)).text(), original)
+  stage(28)
+  // Desktop can expand a folder in the sidebar. The phone's flat accordion only accepts files.
+  const nested = "src/Код.ts"
+  await Bun.write(join(directory, nested), "export const example = 45\n")
+  type Row = { file: string; additions: number; patch: string }
+  const rows = async (mode: string) => (await read("/diff", `&mode=working&${mode}`)) as Row[]
+  assert.deepEqual(
+    (await rows("untracked=folders&context=0")).map((row) => row.file),
+    ["src/"],
+  )
+  const full = await rows("untracked=files&context=1000000")
+  assert.deepEqual(
+    full.map((row) => row.file),
+    [nested],
+  )
+  assert.equal(full[0].additions, 1)
+  assert.ok(full[0].patch.includes("+export const example = 45"))
+  assert.equal(git("ls-files", "--", nested), "")
   return initMs
 }

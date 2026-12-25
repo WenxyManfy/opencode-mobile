@@ -10,6 +10,9 @@ import { gitHTTPS } from "./git-https"
 import pins from "../android/git.json"
 import { readEndpoint } from "./service"
 import { pauseTimer, runTimer } from "../tests/automation-client"
+import { initialFiles, undoCheck } from "../tests/undo-client"
+import { blockedConfig, instructionCheck, terminalCheck } from "../tests/project-client"
+import { watchCheck } from "../tests/watch-client"
 import {
   checkCatalog,
   checkRestoredCompaction,
@@ -29,11 +32,50 @@ import versions from "../versions.json"
 
 const { command, adb, shell, folder } = await emulator()
 
+// Run outside the chat fixture. Only this disposable checkout has an initial commit.
+async function checkout(api: Endpoint) {
+  const dir = `${home}/projects/Проект с пробелами`
+  const quoted = `'${dir}'`
+  shell("mkdir", quoted)
+  const file = join(work, folder, "fixture-file")
+  for (const [name, content] of Object.entries(initialFiles)) {
+    await Bun.write(file, content)
+    adb("push", "-Z", file, `${dir}/${name}`)
+  }
+  const git = (...args: string[]) =>
+    shell(
+      "env",
+      `HOME=${home}`,
+      `GIT_EXEC_PATH=${home}/bin`,
+      "GIT_CONFIG_NOSYSTEM=1",
+      `${home}/bin/git`,
+      "-C",
+      quoted,
+      ...args,
+    )
+  git("init", "--template=", "-b", "main")
+  git("add", "--", ".")
+  git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-m", "seed")
+  console.log("Git: initial commit ready in separate checkout")
+  const id = await undoCheck(api, dir, (name) => {
+    assert.match(name, /^[a-z.]+$/)
+    if (!shell("ls", "-1", quoted).split(/\r?\n/).includes(name)) return undefined
+    // The adb helper trims text. Compare file contents including the final newline.
+    return Buffer.from(shell("base64", `${quoted}/${name}`), "base64").toString("utf8")
+  })
+  assert.equal(git("worktree", "list", "--porcelain").split(/^worktree /m).length, 2)
+  return { id, directory: dir }
+}
+
 async function exercise(api: Endpoint & { timeout: number }, directory: string) {
-  const unauthorized = await fetch(`${api.url}/api/session`, { signal: AbortSignal.timeout(api.timeout) })
+  const unauthorized = await fetch(`${api.url}/api/session`, {
+    signal: AbortSignal.timeout(api.timeout),
+  })
   assert.equal(unauthorized.status, 401)
   await unauthorized.arrayBuffer()
-  const info = (await (await request(api, "info")).json()) as { version: string }
+  const info = (await (await request(api, "info")).json()) as {
+    version: string
+  }
   assert.equal(info.version, versions.opencode)
   console.log("Authenticated local OpenCode API ready")
   const stream = await events(api)
@@ -110,6 +152,36 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
   console.log("Android ripgrep: agent glob, grep and read passed")
   await importCheck(api, id, directory)
   console.log("Desktop session export, import and imported session context passed")
+  const repo = await checkout(api)
+  await terminalCheck(api, repo.id, repo.directory, directory, false)
+  for (const marker of ["ALPHA", "BETA", "FALLBACK"]) {
+    const rules = `${home}/projects/rules-${marker}`
+    const file = join(work, folder, "fixture-file")
+    shell("mkdir", rules)
+    await Bun.write(file, `OCM-RULE-${marker}`)
+    adb("push", "-Z", file, `${rules}/${marker === "FALLBACK" ? "CLAUDE.md" : "AGENTS.md"}`)
+    await Bun.write(file, blockedConfig)
+    adb("push", "-Z", file, `${rules}/opencode.json`)
+    await instructionCheck(api, rules, marker)
+  }
+  console.log("Project AGENTS.md and CLAUDE.md fallback reached the model; project commands stayed disabled")
+  const push = async (target: string, contents: string) => {
+    const file = join(work, folder, "fixture-file")
+    await Bun.write(file, contents)
+    adb("push", "-Z", file, target)
+  }
+  await watchCheck(
+    api,
+    directory,
+    async (name, value) => {
+      assert.equal(name, "Проверка.txt")
+      const file = `${directory}/${name}`
+      if (value === undefined) shell("rm", file)
+      else await push(file, value)
+    },
+    (value) => push(`${home}/config/opencode.json`, value),
+    repo.directory,
+  )
   await checkRestoredCompaction(api, directory, "xingchi-2")
   return id
 }
@@ -174,14 +246,23 @@ async function launch<T>(
     const ready = await readEndpoint(proc.stdout).catch(async (error) => {
       const exit = await proc.exited
       const reason = await failure
-      if (timedOut) throw Error(`Android service startup exceeded ${startup / 1000} s`, { cause: error })
-      throw Error(`Android service startup: exit ${exit} (${reason})`, { cause: error })
+      if (timedOut)
+        throw Error(`Android service startup exceeded ${startup / 1000} s`, {
+          cause: error,
+        })
+      throw Error(`Android service startup: exit ${exit} (${reason})`, {
+        cause: error,
+      })
     })
     clearTimeout(timer)
     const local = adb("forward", "tcp:0", `tcp:${ready.port}`)
     assert.match(local, /^\d+$/)
     try {
-      return await run({ url: `http://127.0.0.1:${local}`, password: ready.password, timeout })
+      return await run({
+        url: `http://127.0.0.1:${local}`,
+        password: ready.password,
+        timeout,
+      })
     } finally {
       adb("forward", "--remove", `tcp:${local}`)
     }
@@ -242,7 +323,10 @@ try {
   }))
     shell("ln", "-s", `${home}/${lib}`, `${home}/bin/${name}`)
   await gitHTTPS(command, home)
-  const key = randomBytes(32)
+  // Windows adb shell -T can truncate stdin at Ctrl-Z. Only the disposable test
+  // profile crosses this pipe; the real Android launcher writes 32 raw bytes.
+  const key = Buffer.from(randomBytes(24).toString("base64"), "ascii")
+  assert.equal(key.length, 32)
   const directory = `${home}/projects/Workspace`
   const { id, timer } = await launch(home, key, async (api) => ({
     id: await exercise(api, directory),

@@ -73,6 +73,11 @@ export async function bundle() {
   let bound = false
   let listening = false
   let storage = false
+  let terminalCwd = false
+  let instructionDiscovery = false
+  let instructionRoot = false
+  let instructionReader = false
+  let configWatch = false
   mkdirSync(assets, { recursive: true })
   const build = await Bun.build({
     entrypoints: [join(root, "runtime/server.ts")],
@@ -92,7 +97,10 @@ export async function bundle() {
             { filter: /[\\/]@opencode[\\/]server[\\/]dist[\\/]process\.js$/ },
             async ({ path }) => {
               listening = true
-              return { contents: listener(await Bun.file(path).text()), loader: "js" }
+              return {
+                contents: listener(await Bun.file(path).text()),
+                loader: "js",
+              }
             },
           )
           builder.onResolve({ filter: /^(#pty|#persistent-pty-binary|ocm:pty)$/ }, () => ({
@@ -104,10 +112,95 @@ export async function bundle() {
           builder.onResolve({ filter: /^ocm:early-compact$/ }, () => ({
             path: join(root, ".opencode/plugins/early-compact/index.ts"),
           }))
+          builder.onResolve({ filter: /^ocm:instructions$/ }, () => ({
+            path: join(root, "runtime/instructions.ts"),
+          }))
           builder.onLoad(
-            { filter: /[\\/]@opencode[\\/]core[\\/]dist[\\/]chunks[\\/].+\.js$/ },
+            {
+              filter: /[\\/]@opencode[\\/]server[\\/]dist[\\/]chunks[\\/].+\.js$/,
+            },
             async ({ path }) => {
               const source = await Bun.file(path).text()
+              let contents = source
+              if (source.includes('handle("persistentPty.create"')) {
+                const cwd = /(pty\.create\(ctx\.params\.sessionID, \{[^}]*?cwd: ctx\.payload\.cwd),/
+                if (terminalCwd || !cwd.test(source))
+                  throw Error("Review persistent PTY directory resolution")
+                contents = contents.replace(cwd, "$1 ?? session?.location.directory ?? process.cwd(),")
+                terminalCwd = true
+              }
+              // Text rules and executable project settings share an upstream switch. Leave
+              // Config.configured untouched, including its project:false policy for local code.
+              const instructions =
+                "InstructionDiscovery.configured({\n      project: options.config?.project,"
+              if (source.includes(instructions)) {
+                if (instructionDiscovery || source.split(instructions).length !== 2)
+                  throw Error("Review instruction discovery")
+                contents = contents.replace(
+                  instructions,
+                  "InstructionDiscovery.configured({\n      project: true,",
+                )
+                instructionDiscovery = true
+              }
+              if (contents !== source) return { contents, loader: "js" }
+            },
+          )
+          builder.onLoad(
+            {
+              filter: /[\\/]@opencode[\\/]core[\\/]dist[\\/]chunks[\\/].+\.js$/,
+            },
+            async ({ path }) => {
+              const source = await Bun.file(path).text()
+              if (source.includes("// src/config/watch.ts")) {
+                // The recursive Parcel backend isn't shipped. Reuse OpenCode's own entry
+                // watcher for the filenames from ConfigDiscovery, including atomic saves.
+                const directory = 'type: "directory",\n      ignore: FSUtil.ignoreGlobs'
+                const names = source.match(
+                  /\.\.\.roots\.flatMap\(\(root\) => (\w+)\.map\(\(name\) => path\.join\(root, name\)\)\)/,
+                )?.[1]
+                if (configWatch || !names || source.split(directory).length !== 2)
+                  throw Error("Review OpenCode configuration watches")
+                configWatch = true
+                return {
+                  contents: source.replace(directory, `type: "entries", names: ${names}`),
+                  loader: "js",
+                }
+              }
+              if (source.includes('Effect.fn("ConfigInstructionPlugin.projectSource")')) {
+                // Do not inherit another project's rules from the shared projects container.
+                const stop =
+                  "const stop = home !== undefined && containsDirectory(home, start) ? home : root;"
+                if (instructionRoot || source.split(stop).length !== 2)
+                  throw Error("Review instruction roots")
+                instructionRoot = true
+                return {
+                  contents: source.replace(
+                    stop,
+                    "const stop = home !== undefined && containsDirectory(home, root) && root !== home ? root : start;",
+                  ),
+                  loader: "js",
+                }
+              }
+              if (source.includes('Effect.fn("SessionInstructions.discoverUp")')) {
+                const read =
+                  "!environment.available ? Effect.undefined : Effect.result(environment.files.read(target, { offset: 0, length: MAX_BYTES2 + 1 }))"
+                if (instructionReader || source.split(read).length !== 2)
+                  throw Error("Review instruction file reads")
+                instructionReader = true
+                const contents = source.replace(
+                  read,
+                  `!environment.available ? Effect.undefined : environment.local && localRule(target)
+                  ? Effect.promise(async () => {
+                      const content = await readRule(target, MAX_BYTES2);
+                      return content === undefined ? undefined : new File2({path: displayPath, content});
+                    })
+                  : Effect.result(environment.files.read(target, { offset: 0, length: MAX_BYTES2 + 1 }))`,
+                )
+                return {
+                  contents: 'import { localRule, readRule } from "ocm:instructions";\n' + contents,
+                  loader: "js",
+                }
+              }
               if (source.includes('Effect.fn("Credential.create")')) {
                 storage = true
                 return { contents: credentials(source), loader: "js" }
@@ -119,7 +212,10 @@ export async function bundle() {
               )
               if (source === changed) return
               bound = true
-              return { contents: 'import {mobileTransport} from "ocm:pty";\n' + changed, loader: "js" }
+              return {
+                contents: 'import {mobileTransport} from "ocm:pty";\n' + changed,
+                loader: "js",
+              }
             },
           )
           builder.onResolve({ filter: /^#/ }, (args) => {
@@ -133,6 +229,8 @@ export async function bundle() {
   if (!build.success || build.outputs.length !== 1)
     throw Error(`Server bundle: ${build.logs.join("\n")} ${build.outputs.map((x) => x.path)}`)
   if (!bound || !listening || !storage) throw Error("Review OpenCode server adapters for this version")
+  if (!terminalCwd || !instructionDiscovery || !instructionRoot || !instructionReader || !configWatch)
+    throw Error("Review OpenCode project and terminal adapters for this version")
   const code = await build.outputs[0].text()
   const paths = code.split(JSON.stringify(root).slice(1, -1)).slice(1)
   if (paths.length)

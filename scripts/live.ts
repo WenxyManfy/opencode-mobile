@@ -10,4 +10,5 @@ const proc = Bun.spawnSync([process.execPath, "test", "./tests/chat.test.ts"], {
   stdout: "inherit",
   stderr: "inherit",
 })
-process.exitCode = proc.exitCode
+if (!proc.success) process.exit(proc.exitCode || 1)
+await import("./rune-tools")

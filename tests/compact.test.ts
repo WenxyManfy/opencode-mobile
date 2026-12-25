@@ -92,6 +92,7 @@ test("early compaction counts assistant steps, resumes a loaded chat and waits f
   expect(await replay([90], 1, "other")).toHaveLength(0)
   expect(await replay([90], 1, "xingchi-backup")).toHaveLength(0)
   expect(await replay([70], 1, "xingchi-2")).toEqual([{ sessionID: "test", delivery: "steer", at: 70 }])
+  expect(await replay([70], 1, "xingchi-3")).toEqual([{ sessionID: "test", delivery: "steer", at: 70 }])
   expect(await replay([90], 1, "xingchi", "elsewhere")).toHaveLength(0)
 })
 

@@ -27,8 +27,9 @@ test("bundled service: a restored session compacts before step 100", async () =>
     await Bun.write(join(home, "config/opencode.json"), config)
     const api = await launch(home, 0, true, randomBytes(32))
     try {
-      await checkRestoredCompaction(api, join(home, "projects/Workspace"))
-      await checkRestoredCompaction(api, join(home, "projects/Workspace"), "xingchi-2")
+      for (const id of ["xingchi", "xingchi-2", "xingchi-3"]) {
+        await checkRestoredCompaction(api, join(home, "projects/Workspace"), id)
+      }
     } finally {
       await api.close()
     }
