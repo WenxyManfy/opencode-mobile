@@ -17,6 +17,7 @@
     "test:upgrade": "bun scripts/upgrade.ts",
     "preview": "bun scripts/host.ts",
     "compare": "bun scripts/compare.ts",
+    "compare:android": "bun scripts/android-compare.ts",
     "live": "bun scripts/live.ts",
     "typecheck": "bun check --no-script --no-pretty"
   },
