@@ -42,7 +42,9 @@ export async function watchCheck(
   } finally {
     stream.close()
   }
-  const changes = await events({ ...api, timeout: api.timeout ? 90000 : 10000 })
+  // On software ARM64 the config → command refresh for several open projects
+  // can exceed 90 s of host time. Use the same bound as the Android API checks.
+  const changes = await events({ ...api, timeout: api.timeout ?? 10000 })
   try {
     const locations = second ? [directory, second] : [directory]
     const commands = async (location: string) =>
@@ -55,11 +57,14 @@ export async function watchCheck(
     }
     for (const location of locations) assert.ok(!(await commands(location)).includes("fixturelive"))
     assert.equal(await flag(), false)
+    const start = Date.now()
     await configure(
       JSON.stringify({ ...JSON.parse(config), commands: { fixturelive: { template: "Local fixture" } } }),
     )
-    // A global change emits one event per active location. Always re-read the
-    // target location because the event may belong to another open project.
+    // Require an event even if the first GET already sees the new command.
+    // A global change emits events for multiple locations; verify each one by GET.
+    await changes.next("command.updated")
+    console.log(`Config: command.updated after ${Date.now() - start} ms`)
     for (const location of locations) {
       for (let i = 0; i < 12 && !(await commands(location)).includes("fixturelive"); i++)
         await changes.next("command.updated")
@@ -71,7 +76,7 @@ export async function watchCheck(
     )
     for (let i = 0; i < 12 && !(await flag()); i++) await changes.next("config.updated")
     assert.equal(await flag(), true)
-    console.log("Config: external command change and API flag patch applied without a reload")
+    console.log(`Config: command in ${locations.length} projects and API flag applied without a restart`)
   } finally {
     changes.close()
   }
