@@ -203,13 +203,15 @@ mod portable;
 pub use portable::*;`,
     ),
   )
-  adapt("crates/opencode-kit/src/client.rs", (src) =>
-    src.replace(
+  adapt("crates/opencode-kit/src/client.rs", (src) => {
+    const client = src.replace(
       'std::env::var("OPENCODE_SERVER_PASSWORD")\n            .ok()',
       `std::env::var("OPENCODE_SERVER_PASSWORD")
             .ok().filter(|_| std::env::var("OPENCODE_SERVER_URL").as_deref() == Ok(clean.as_str()))`,
-    ),
-  )
+    )
+    if (client === src) throw Error("Review Desktop server password scope")
+    return device ? client + "\n" + read(join(root, "android/phone/vcs_client.rs")) : client
+  })
   adapt("apps/desktop/src/shell/view/mod.rs", (src) =>
     src
       .replace(

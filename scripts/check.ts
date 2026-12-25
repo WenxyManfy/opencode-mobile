@@ -160,9 +160,7 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   const desktop = readFileSync(join(dir, app))
   if (commands.length) {
     assert.ok(desktop.includes("directory-picker-zip"), "Missing project ZIP picker")
-    assert.ok(
-      desktop.includes("android-git-init") && desktop.includes("/api/vcs/init?location%5Bdirectory%5D="),
-    )
+    assert.ok(desktop.includes("android-git-init") && desktop.includes("/api/vcs/init?"))
   }
   for (const key of [
     "narrow-view-session",

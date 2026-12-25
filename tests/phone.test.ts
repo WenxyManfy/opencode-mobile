@@ -36,7 +36,12 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   expect(folder).toContain("if o.local_zip()")
   expect(folder).toContain("PickerAction::ImportZip => s.import_project_zip(tx)")
   expect(files.get("features/review/src/lib.rs")).toContain('key("android-git-init")')
-  expect(files.get("features/review/src/engine.rs")).toContain("/api/vcs/init?location%5Bdirectory%5D=")
+  expect(files.get("features/review/src/engine.rs")).toContain("server.android_init_git(")
+  const vcs = readFileSync(join(root, "android/phone/vcs_client.rs"), "utf8")
+  expect(vcs.match(/"POST"/g)).toHaveLength(1)
+  expect(vcs).toContain("/api/vcs/init?{query}")
+  expect(vcs).toContain("/api/vcs?{query}")
+  expect(vcs).toContain('info.provider.as_deref() == Some("git")')
   expect(files.get("features/review/src/mobile/mod.rs")).toContain("crate::android_git::action(s, p, id)")
   expect(files.get("plugins/review/panel.js")).toContain("main.push(noGit(env, doc))")
   expect(

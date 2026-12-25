@@ -221,8 +221,7 @@ export function phoneLayout(adapt: Adapt) {
       `$&
         ReviewJob::CreateGit { session_id, base, dir } => {
             if server.base != base { return ReviewReply::CreatedGit { session_id, base, dir, result: None } }
-            let path = format!("/api/vcs/init?location%5Bdirectory%5D={}", opencode_search::query::percent_encode(&dir));
-            let result = server.write("POST", &path, None).await.map(|_| ());
+            let result = server.android_init_git(&opencode_search::query::percent_encode(&dir)).await;
             ReviewReply::CreatedGit { session_id, base, dir, result: Some(result) }
         }`,
     ],
