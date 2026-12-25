@@ -6,17 +6,19 @@ import pkg from "../package.json"
 import { signingCertificate } from "./check"
 import { apk, sha, tools, run } from "./tools"
 
-const dir = join(dirname(apk), pkg.version)
+const version = Bun.argv[2] ?? pkg.version
+assert.match(version, /^\d+\.\d+\.\d+$/, "Expected an archived port version, e.g. 0.3.0")
+const dir = join(dirname(apk), version)
 const report = await Bun.file(join(dir, "android.json")).json()
 const archived = join(dir, basename(apk))
-assert.equal(report.version, pkg.version)
+assert.equal(report.version, version)
 assert.equal(report.apk, basename(apk))
 assert.equal(report.sha256, await sha(archived))
 assert.equal((await Bun.file(`${archived}.sha256`).text()).trim(), `${report.sha256}  ${report.apk}`)
 assert.equal(report.certificate, signingCertificate(archived))
 const info = run([join(tools, "aapt"), "dump", "badging", archived])
 assert.match(info, /^package: name='dev\.ocmobile\.app\.preview'/m)
-assert.ok(info.includes(`versionCode='${report.versionCode}' versionName='${pkg.version}-preview'`))
+assert.ok(info.includes(`versionCode='${report.versionCode}' versionName='${version}-preview'`))
 
 const gallery = await Bun.file(join(dir, "index.html")).text()
 const hashes = new Set<string>()
