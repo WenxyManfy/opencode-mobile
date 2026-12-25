@@ -39,6 +39,7 @@ export async function launch(home: string, port = 0, fixture = false, dataKey?: 
     LOCALAPPDATA: home,
     OCM_HOME: home,
     OCM_KEY_STDIN: dataKey ? "1" : undefined,
+    OCM_RESUME_SESSIONS: dataKey ? "1" : undefined,
     OCM_PORT: String(port),
     XDG_DATA_HOME: join(home, "data"),
     XDG_CONFIG_HOME: join(home, "config"),
@@ -64,6 +65,10 @@ export async function launch(home: string, port = 0, fixture = false, dataKey?: 
       url: `http://127.0.0.1:${ready.port}`,
       password: ready.password,
       env,
+      terminate: async () => {
+        proc.kill()
+        await proc.exited
+      },
       close: async () => {
         const force = setTimeout(() => proc.kill(), 6000)
         await proc.stdin.end()

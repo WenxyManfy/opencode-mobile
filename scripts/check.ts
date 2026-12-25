@@ -152,7 +152,14 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     assert.ok(desktop.includes(key), `Missing Desktop control or service: ${key}`)
   const server = readFileSync(join(dir, script), "utf8")
   assert.ok(server.includes("OCM_READY "))
-  for (const text of ["OCM_KEY_STDIN", "opencode.credential.v1", "OPENCODE_RIPGREP_PATH"])
+  for (const text of [
+    "OCM_KEY_STDIN",
+    "opencode.credential.v1",
+    "OPENCODE_RIPGREP_PATH",
+    "early-compact",
+    "OCM_RESUME_SESSIONS",
+    "service-owner.sqlite",
+  ])
     assert.ok(server.includes(text), text)
   assert.ok(!/[a-zA-Z]:\\\\[^"\n]*\\\\node_modules\\\\/.test(server), "Server contains a Windows build path")
   assert.ok(!server.includes("local-test-key"), "Test provider found in packaged service")
@@ -171,6 +178,8 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     "Landroid/provider/DocumentsProvider;",
     "AndroidKeyStore",
     "OCM_KEY_STDIN",
+    "OCM_RESUME_SESSIONS",
+    await sha(join(dir, script)),
     "librg.so",
     "server.mjs",
     "Ldev/rune/RuneView;",

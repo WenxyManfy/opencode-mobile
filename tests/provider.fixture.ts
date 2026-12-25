@@ -50,6 +50,26 @@ globalThis.fetch = Object.assign(
     }
     const delta = (text: string, finish_reason: string | null) =>
       `data: ${JSON.stringify({ id: "chatcmpl-local", object: "chat.completion.chunk", created: 10, model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason }] })}\n\n`
+    const messages = JSON.stringify(body.messages)
+    if (messages.includes("Return only the structured summary")) {
+      return new Response(delta("## Objective\n- Local checkpoint complete.", "stop") + "data: [DONE]\n\n", {
+        headers: { "Content-Type": "text/event-stream" },
+      })
+    }
+    if (
+      messages.includes("interrupt-fixture") &&
+      !messages.includes("The server restarted while you were working")
+    ) {
+      // The test terminates just this child once it receives the first token.
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(delta("Partial fixture output", null)))
+          },
+        }),
+        { headers: { "Content-Type": "text/event-stream" } },
+      )
+    }
     return new Response(delta("Ответ ", null) + delta("получен", "stop") + "data: [DONE]\n\n", {
       headers: { "Content-Type": "text/event-stream" },
     })

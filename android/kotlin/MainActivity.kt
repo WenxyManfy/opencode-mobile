@@ -12,10 +12,12 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import android.view.Window
 import dev.rune.RuneActivity
 import java.io.File
+import java.security.MessageDigest
 import kotlin.concurrent.thread
 
 // Wait for the real OpenCode service off the UI thread. Do not allow an intent to supply a URL,
@@ -24,19 +26,45 @@ private object Core {
     @Volatile private var child: Process? = null
     fun running() = child?.isAlive == true
 
-    @Synchronized fun start(ctx: Context) {
-        if (running()) return
-        val home = ctx.filesDir.canonicalFile
+    private fun cached(file: File): Boolean = runCatching {
+        val mode = Os.lstat(file.path).st_mode
+        if (!OsConstants.S_ISREG(mode) || (mode and 0x92) != 0) return false // writable by anyone
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val length = input.read(buffer)
+                if (length == -1) break
+                digest.update(buffer, 0, length)
+            }
+        }
+        digest.digest().joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') } == SERVICE_SHA256
+    }.getOrDefault(false)
+
+    private fun service(ctx: Context): File {
         val cache = ctx.codeCacheDir
         val js = File(cache, "server.mjs")
+        if (cached(js)) {
+            Log.i("OpenCode", "Verified cached service")
+            return js
+        }
         val tmp = File.createTempFile("server", ".tmp", cache)
         try {
             tmp.outputStream().use { out ->
                 check(tmp.setReadOnly())
-                ctx.assets.open("server.mjs").use { it.copyTo(out) }
+                ctx.assets.open("server.mjs").use { it.copyTo(out, 64 * 1024) }
             }
             Os.rename(tmp.absolutePath, js.absolutePath)
         } finally { tmp.delete() }
+        Log.i("OpenCode", "Installed service asset")
+        return js
+    }
+
+    @Synchronized fun start(ctx: Context) {
+        if (running()) return
+        val home = ctx.filesDir.canonicalFile
+        val cache = ctx.codeCacheDir
+        val js = service(ctx)
         val libraries = ctx.applicationInfo.nativeLibraryDir
         val builder = ProcessBuilder(File(libraries, "libbun.so").absolutePath,
             "--no-env-file", "--no-install", js.absolutePath).directory(home)
@@ -53,21 +81,23 @@ private object Core {
             put("OCM_HOME",home.absolutePath)
             put("OPENCODE_RIPGREP_PATH", File(libraries, "librg.so").absolutePath)
             put("OCM_KEY_STDIN", "1")
+            put("OCM_RESUME_SESSIONS", "1")
             put("OCM_PORT",ctx.getSharedPreferences("service",0).getInt("port",0).toString())
         }
         builder.redirectError(File("/dev/null"))
-        val key = ProviderKey.load(ctx)
-        val proc = try {
-            builder.start().also { child ->
-                try {
-                    child.outputStream.write(key)
-                    child.outputStream.flush()
-                } catch (e: Exception) {
-                    child.destroyForcibly()
-                    throw e
-                }
-            }
-        } finally { key.fill(0) }
+        // Bun can parse the bundle during the Keystore round trip. Its first
+        // operation before opening the database is to receive this key.
+        val proc = builder.start()
+        try {
+            val key = ProviderKey.load(ctx)
+            try {
+                proc.outputStream.write(key)
+                proc.outputStream.flush()
+            } finally { key.fill(0) }
+        } catch (e: Exception) {
+            proc.destroyForcibly()
+            throw e
+        }
         val handler = Handler(Looper.getMainLooper())
         val timeout = Runnable { proc.destroyForcibly() }
         // Cross-architecture software emulation can take minutes to execute even a cold JS import.

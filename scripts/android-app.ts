@@ -138,6 +138,7 @@ try {
   let relaunched = false
   let resumed = false
   const wordmarks: string[] = []
+  const assets: { pid: string; message: string }[] = []
   for await (const line of createInterface({
     input: Readable.from(proc.stdout),
   })) {
@@ -153,6 +154,8 @@ try {
     if (!match) continue
     const [, tag, processID, message] = match
     if (tag === "OpenCode" && message === "Cold launch wordmark") wordmarks.push(processID)
+    if (tag === "OpenCode" && ["Installed service asset", "Verified cached service"].includes(message))
+      assets.push({ pid: processID, message })
     if (
       restore &&
       processID === previous &&
@@ -211,6 +214,12 @@ try {
   }
   assert.ok(frame && pid, "No first frame from the installed client")
   assert.deepEqual(wordmarks, [pid], "Expected exactly one cold launch wordmark before the first frame")
+  assert.deepEqual(
+    assets.map((event) => event.pid),
+    [pid],
+    "Expected one service asset decision",
+  )
+  console.log(assets[0].message)
   if (restore) {
     assert.notEqual(pid, previous)
     assert.ok(resumed, "Android launched a new task instead of restoring DesktopActivity")

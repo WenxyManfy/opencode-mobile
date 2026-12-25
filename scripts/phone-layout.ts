@@ -58,8 +58,35 @@ export function phoneLayout(adapt: Adapt) {
       "if s.narrow_sm() { $& } else { col().w_full().gap(8.0).child(manage(p)).children(check_btn) }",
     ],
   ])
+  // Rune normally focuses the first text field in a modal, even when the TextEdit
+  // itself starts unfocused. Give the list a non-editable initial focus target.
+  const listFocus = ".focusable(true).tab_index(-1).no_focus_ring().autofocus()"
   patch("features/connect/src/view.rs", [
     ['text(opencode_i18n::t!("dialog.provider.description")).font(DESCRIPTION).color(p.muted)', "$&.wrap()"],
+    ["build_picker_frame(p, Some(field), sections)", `$&${listFocus}`],
+  ])
+  patch("features/connect/src/lib.rs", [
+    ['search: focused(""),', 'search: TextEdit::new(""),'],
+    ['open.search = focused("");', 'open.search = TextEdit::new("");'],
+    ['tx.focus("connect-models-search", false);', 'tx.focus("connect-body", false);'],
+    [
+      "open.search.focused = open.dialog.provider.is_none() && open.dialog.group.is_none();",
+      "open.search.focused = false;",
+    ],
+  ])
+  patch("features/connect/src/steps/models.rs", [['.key("connect-body")', `$&${listFocus}`]])
+  patch("features/switcher/src/actions.rs", [
+    ["sw.search.focused = true;", "if !was_open { sw.search.focused = false; }"],
+  ])
+  patch("features/switcher/src/view.rs", [
+    ['dlg::compact_search_row("switcher-field", search_metrics, leading, input, trailing)', `$&${listFocus}`],
+  ])
+  patch("features/switcher/src/project/mod.rs", [["ps.search.focused = true;", "ps.search.focused = false;"]])
+  patch("features/switcher/src/project/view.rs", [
+    [
+      'dlg::compact_search_row("project-switcher-field", dlg::COMPACT_SEARCH_ROW, leading, input, None)',
+      `$&${listFocus}`,
+    ],
   ])
   patch("features/connect/src/unpaid.rs", [
     [
@@ -111,13 +138,14 @@ export function phoneLayout(adapt: Adapt) {
     ],
   ])
   patch("apps/desktop/src/shell/view/titlebar.rs", [
+    ["current.as_deref(),\n        home,", "$&\n        s.automations_shown(),"],
     [
       "let trigger = narrow_tabs_trigger(s, p);",
       `let home = s.home_shown() && !s.settings_open();
         let nav = row().center_y().no_window_drag()
             .child(home_button(p, home).size(32.0, 30.0))
             .child(search_button(p, s.search_label()).size(32.0, 30.0))
-            .child(automations_button(p, *s.route == Route::Automations).size(32.0, 30.0));
+            .child(automations_button(p, *s.route == Route::Automations && !s.settings_open()).size(32.0, 30.0));
         bar = bar.leading(nav).trailing(new_button(p).size(32.0, 30.0));
         let trigger = narrow_tabs_trigger(s, p).fill(p.layer2);`,
     ],
@@ -185,7 +213,27 @@ export function phoneLayout(adapt: Adapt) {
     [/\/\/\/ Corvu's bottom drawer[^]*?(?=fn dismiss_tabs_dyn)/, ""],
     [/fn drag_sheet\([^]*/, view("popovers") + "\n"],
   ])
+  // Home and Automations are routes without a selected tab. Keep the current
+  // route in the memo key too, so changing routes cannot reuse a draft label.
+  patch("features/narrow/src/host.rs", [
+    ["fn home_shown(&self) -> bool {", "fn automations_shown(&self) -> bool { false }\n    $&"],
+  ])
+  patch("apps/desktop/src/shell/narrow.rs", [
+    [
+      "fn home_shown(&self) -> bool {",
+      "fn automations_shown(&self) -> bool { *self.route == Route::Automations }\n\n    $&",
+    ],
+  ])
   patch("features/narrow/src/tabs.rs", [
+    [
+      'None if s.home_shown() => t!("home.title").to_owned(),',
+      'None if s.automations_shown() => t!("automations.title").to_owned(),\n        $&',
+    ],
+    [
+      '.child(row().key("avatar").size(16.0, 16.0).center().child(lead))',
+      '.children((!s.automations_shown()).then(|| row().key("avatar").size(16.0, 16.0).center().child(lead)))',
+    ],
+    [".px(8.0)\n        .gap(8.0)", ".px(6.0)\n        .gap(5.0)"],
     ["const DRAWER_MT: f32 = 8.0;", "const DRAWER_MT: f32 = 0.0;"],
     ["const DRAWER_GAP: f32 = 8.0;", "const DRAWER_GAP: f32 = 3.0;"],
     [/44\.0/g, "34.0"],
@@ -322,7 +370,7 @@ $&`,
       `if rune::memo::layout_size("zoom").is_some_and(|[w, _]| w < 540.0) {
                         col().items_start().gap(8.0)
                     } else { row() }
-                        .key("manage-models-header")`,
+                        .key("manage-models-header")${listFocus}`,
     ],
     [
       /col\(\)\s*\.grow\(1\.0\)\s*\.shrink\(\)\s*\.gap\(2\.0\)/,

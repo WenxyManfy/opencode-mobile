@@ -1,6 +1,7 @@
 // Desktop speaks the same authenticated API and event stream here as on a workstation.
 import { ServerProcess } from "@opencode/server/process"
 import { Effect } from "effect"
+import { Database } from "bun:sqlite"
 import { mkdir, realpath } from "node:fs/promises"
 import { join } from "node:path"
 import versions from "../versions.json"
@@ -25,6 +26,15 @@ const closed = new Promise<void>((resolve) => {
 })
 await initCredentials()
 process.stdin.resume()
+// Startup recovery must never resume work that still belongs to another process.
+// A separate SQLite file holds the process lock, including while the previous
+// child drains its last streams. It never locks the actual session database.
+if (process.env.OCM_RESUME_SESSIONS === "1") {
+  const owner = new Database(join(home, "service-owner.sqlite"))
+  owner.exec("PRAGMA busy_timeout = 15000")
+  owner.exec("BEGIN EXCLUSIVE")
+  process.once("exit", () => owner.close())
+}
 const password = crypto.randomUUID() + crypto.randomUUID()
 const port = Number(process.env.OCM_PORT || 0)
 const start = (listen: number) =>

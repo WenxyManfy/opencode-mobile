@@ -12,21 +12,28 @@ async function replay(
   providerID = "xingchi",
   directory = "project",
   other = 0,
+  child = false,
 ) {
   const requests: { delivery: string; sessionID: string; at: number }[] = []
   const done = Promise.withResolvers<void>()
   let at = 0
+  let before: (event: { sessionID: string }) => Promise<void>
   async function* subscribe() {
     try {
       for (const step of steps) {
-        if (step === "switch") {
+        if (step === "before") {
+          await before({ sessionID: "test" })
+        } else if (step === "switch") {
           yield { type: "session.model.selected", data: { sessionID: "test" } }
         } else if (typeof step === "string") {
           yield { type: `session.compaction.${step}`, data: { sessionID: "test" } }
         } else {
           for (let i = 0; i < step; i++) {
             at++
-            yield { type: "session.step.ended", data: { sessionID: "test", finish: "tool-calls" } }
+            yield {
+              type: "session.step.ended",
+              data: { sessionID: "test", assistantMessageID: `msg_${at}`, finish: "tool-calls" },
+            }
           }
         }
       }
@@ -34,11 +41,20 @@ async function replay(
       done.resolve()
     }
   }
-  const stop = compact.setup({
+  const stop = await compact.setup({
     location: { directory: "project" },
     event: { subscribe },
     session: {
-      get: async () => ({ model: { providerID }, location: { directory } }),
+      hook: async (name: string, handler: typeof before) => {
+        if (name !== "experimental.step") throw Error(name)
+        before = handler
+        return { dispose: async () => {} }
+      },
+      get: async () => ({
+        model: { providerID },
+        location: { directory },
+        parentID: child ? "parent" : undefined,
+      }),
       context: async () => [
         { type: "user" },
         ...Array.from({ length: other }, () => ({
@@ -57,7 +73,7 @@ async function replay(
     },
   } as unknown as Plugin.Context)
   await done.promise
-  stop()
+  await stop()
   return requests
 }
 
@@ -75,6 +91,19 @@ test("early compaction counts assistant steps, resumes a loaded chat and waits f
   expect(await replay([1, "switch", 3], 70)).toHaveLength(1)
   expect(await replay([90], 1, "other")).toHaveLength(0)
   expect(await replay([90], 1, "xingchi", "elsewhere")).toHaveLength(0)
+})
+
+test("a restored Xingchi chat compacts before sending, including at 99 completed responses", async () => {
+  for (const count of [70, 98, 99, 100]) {
+    expect(await replay(["before", "before", 4], count, "xingchi", "project", 32)).toEqual([
+      { sessionID: "test", delivery: "steer", at: 0 },
+    ])
+  }
+  expect(await replay(["before", 1], 69, "xingchi", "project", 33)).toEqual([
+    { sessionID: "test", delivery: "steer", at: 1 },
+  ])
+  expect(await replay(["before", 3], 99, "other")).toHaveLength(0)
+  expect(await replay(["before", 3], 99, "xingchi", "project", 0, true)).toHaveLength(0)
 })
 
 test("the real SDK compacts twice and continues a long tool sequence", () => {

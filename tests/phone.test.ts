@@ -26,6 +26,18 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   })
   expect(files.get("features/narrow/src/sheet.rs")).toContain(".anchored_fit(")
   expect(files.get("features/narrow/src/sheet.rs")).not.toContain("draggable_sheet(")
+  expect(files.get("features/narrow/src/tabs.rs")).toContain(
+    's.automations_shown() => t!("automations.title")',
+  )
+  expect(files.get("apps/desktop/src/shell/view/titlebar.rs")).toContain("s.automations_shown(),")
+  for (const path of [
+    "crates/opencode-pickers/src/manage_ui.rs",
+    "features/connect/src/view.rs",
+    "features/switcher/src/view.rs",
+    "features/switcher/src/project/view.rs",
+  ]) {
+    expect(files.get(path)).toContain(".tab_index(-1).no_focus_ring().autofocus()")
+  }
   for (const id of ["file", "context", "terminal"]) {
     expect(files.get(`plugins/${id}/init.js`)).toMatch(/mobile: \{ title: .*kind: "tab"/)
     expect(files.get("features/plugin-boot/src/later.rs")).toMatch(

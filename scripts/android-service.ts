@@ -9,6 +9,7 @@ import { emulator } from "./emulator"
 import { readEndpoint } from "./service"
 import {
   checkCatalog,
+  checkRestoredCompaction,
   config,
   connectProvider,
   contextChecks,
@@ -100,6 +101,7 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
   console.log("Android ripgrep: agent glob, grep and read passed")
   await importCheck(api, id, directory)
   console.log("Desktop session export, import and imported session context passed")
+  await checkRestoredCompaction(api, directory)
   return id
 }
 
@@ -111,7 +113,7 @@ async function launch<T>(
   const args = [
     `cd ${home} && exec env HOME=${home} OCM_HOME=${home} TMPDIR=${home}`,
     ...["config", "data", "cache", "state"].map((name) => `XDG_${name.toUpperCase()}_HOME=${home}/${name}`),
-    "PATH=/system/bin:/system/xbin SHELL=/system/bin/sh OCM_KEY_STDIN=1",
+    "PATH=/system/bin:/system/xbin SHELL=/system/bin/sh OCM_KEY_STDIN=1 OCM_RESUME_SESSIONS=1",
     `OPENCODE_RIPGREP_PATH=${home}/librg.so`,
     "./libbun.so --no-env-file --no-install --preload ./provider.fixture.ts ./server.mjs",
   ]

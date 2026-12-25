@@ -2,6 +2,7 @@ import { join } from "node:path"
 import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirs, run, ensure, work, platform, compiler, d8, kotlin } from "./tools"
 import { android, root } from "./native"
+import { service } from "./bundle"
 
 // The launch view runs before the native renderer. Compile the same eight outlines directly
 // from the pinned Desktop sources; reject new SVG commands until we can draw them correctly.
@@ -46,6 +47,11 @@ function androidSources() {
   if (original.split(detach).length !== 2) throw Error("Review RuneView.openDocumentFd for this Rune version")
   writeFileSync(view, original.replace(detach, "return pfd.use { it.detachFd() }"))
   writeFileSync(join(sources, "WordmarkPaths.kt"), wordmark())
+  const digest = new Bun.CryptoHasher("sha256").update(readFileSync(service)).digest("hex")
+  writeFileSync(
+    join(sources, "ServiceDigest.kt"),
+    `package dev.ocmobile.app.preview\ninternal const val SERVICE_SHA256 = "${digest}"\n`,
+  )
   return sources
 }
 

@@ -8,8 +8,23 @@ export const service = join(assets, "server.mjs")
 // Keep OpenCode's dispatch, auth, scopes and all handlers. Effect's Node upgrade path expects a
 // Node socket; use its native Bun listener for HTTP, SSE and WebSocket requests on both platforms.
 function listener(source: string) {
+  // The SDK and the HTTP app use the same host-local plugin registry. Register
+  // before startup recovery so a resumed session also gets the pre-step hook.
+  const boot = "if (lifecycle) {\n      yield* installRestartContinuity(context)"
+  if (source.split(boot).length !== 2) throw Error("Review OpenCode server boot and session recovery")
   const code = source
-    .replace('import { createServer } from "node:http";', "")
+    .replace(
+      'import { createServer } from "node:http";',
+      `import { SdkPlugins } from "@opencode/core/plugin/sdk";
+import { PluginPromise } from "@opencode/core/plugin/promise";
+import earlyCompact from "ocm:early-compact";`,
+    )
+    .replace(
+      boot,
+      `yield* Context.get(context, SdkPlugins.Service).register(PluginPromise.fromPromise(earlyCompact));
+    if (lifecycle || process.env.OCM_RESUME_SESSIONS === "1") {
+      yield* installRestartContinuity(context)`,
+    )
     .replace(
       'import { NodeHttpServer } from "@effect/platform-node";',
       'import { BunHttpServer } from "@effect/platform-bun";',
@@ -26,6 +41,7 @@ function listener(source: string) {
     .replace(", Effect.andThen(Effect.sync(() => bound.server.closeAllConnections()))", "")
   if (
     !code.includes("import { BunHttpServer }") ||
+    !code.includes('import earlyCompact from "ocm:early-compact"') ||
     !code.includes("yield* BunHttpServer.make(") ||
     code.includes("closeAllConnections") ||
     code.includes("NodeHttpServer.make(")
@@ -84,6 +100,9 @@ export async function bundle() {
           }))
           builder.onResolve({ filter: /^ocm:credentials$/ }, () => ({
             path: join(root, "runtime/credentials.ts"),
+          }))
+          builder.onResolve({ filter: /^ocm:early-compact$/ }, () => ({
+            path: join(root, ".opencode/plugins/early-compact/index.ts"),
           }))
           builder.onLoad(
             { filter: /[\\/]@opencode[\\/]core[\\/]dist[\\/]chunks[\\/].+\.js$/ },

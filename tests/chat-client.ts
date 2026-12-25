@@ -1,8 +1,15 @@
-// Test-only transport and local provider, shared by the PC and Android service checks.
+// Test-only transport and local providers, shared by the PC and Android service checks.
+import assert from "node:assert/strict"
 export const model = { providerID: "mobile", id: "test-chat" }
 export const config = JSON.stringify({
   model: "mobile/test-chat",
   providers: {
+    xingchi: {
+      name: "Local compaction test",
+      package: "@opencode/ai/providers/openai-compatible",
+      settings: { baseURL: "https://provider.example/v1", apiKey: "local-test-key" },
+      models: { "test-chat": { name: "Local checkpoint" } },
+    },
     mobile: {
       name: "Local test",
       package: "@opencode/ai/providers/openai-compatible",
@@ -186,6 +193,58 @@ export async function importCheck(api: Endpoint, id: string, directory: string) 
   if (!result.includes("Ответ получен")) throw Error("Missing imported history")
   await contextChecks(api, imported.data.id)
   return imported.data.id
+}
+
+// Import 99 completed steps through the real API. One request for a summary
+// must precede the new user message, which must still receive its own reply.
+export async function checkRestoredCompaction(api: Endpoint, directory: string) {
+  const location = { directory }
+  const model = { providerID: "xingchi", id: "test-chat" }
+  const session = (await (
+    await request(api, "session", { title: "Local boundary test", location, model })
+  ).json()) as { data: { id: string } }
+  const id = session.data.id
+  await (await request(api, `session/${id}/prompt`, { text: "Seed" })).arrayBuffer()
+  await (await request(api, `experimental/session/${id}/wait`, {})).arrayBuffer()
+  const info = ((await (await request(api, `session/${id}`)).json()) as { data: object }).data
+  const history = async (target: string) =>
+    (
+      (await (await request(api, `session/${target}/message?order=desc&limit=200`)).json()) as {
+        data: { id: string; type: string; status?: string }[]
+      }
+    ).data.reverse()
+  const seed = await history(id)
+  const pair = seed.filter((m) => m.type === "user" || m.type === "assistant")
+  assert.deepEqual(
+    pair.map((x) => x.type),
+    ["user", "assistant"],
+  )
+  const fresh = (value: string) =>
+    value.slice(0, 4) +
+    crypto
+      .randomUUID()
+      .replaceAll("-", "")
+      .slice(0, value.length - 4)
+  const copy = fresh(id)
+  const messages = Array.from({ length: 99 }, () => pair.map((m) => ({ ...m, id: fresh(m.id) }))).flat()
+  await (
+    await request(api, "experimental/session/import", { info: { ...info, id: copy }, messages, location })
+  ).arrayBuffer()
+  assert.equal((await history(copy)).filter((m) => m.type === "assistant").length, 99)
+  const text = "Continue after 99 steps"
+  await (await request(api, `session/${copy}/prompt`, { text })).arrayBuffer()
+  await (await request(api, `experimental/session/${copy}/wait`, {})).arrayBuffer()
+  const result = await history(copy)
+  assert.equal(result.filter((m) => m.type === "compaction").length, 1)
+  const index = result.findIndex((m) => m.type === "compaction" && m.status === "completed")
+  assert.ok(index >= 0 && JSON.stringify(result[index]).includes("Local checkpoint complete"))
+  const next = result.slice(index + 1).filter((m) => ["assistant", "user"].includes(m.type))
+  assert.deepEqual(
+    next.map((m) => m.type),
+    ["user", "assistant"],
+  )
+  assert.ok(JSON.stringify(next[0]).includes(text) && JSON.stringify(next[1]).includes("Ответ получен"))
+  console.log("Restored 99-step chat: one completed compaction before the next prompt and reply")
 }
 
 export async function terminal(api: Endpoint, pty: string, commands: string) {
