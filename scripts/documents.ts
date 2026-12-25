@@ -5,25 +5,96 @@ type Adapt = (path: string, change: (source: string) => string) => void
 export function documents(adapt: Adapt) {
   // Use the built-in OpenCode directory browser for the local server too.
   adapt("features/projects/src/remote_picker/mod.rs", (src) =>
-    src.replace(
-      'let local = !cfg!(target_arch = "wasm32")',
-      'let local = !cfg!(any(target_arch = "wasm32", target_os = "android"))',
-    ),
+    src
+      .replace(
+        'let local = !cfg!(target_arch = "wasm32")',
+        'let local = !cfg!(any(target_arch = "wasm32", target_os = "android"))',
+      )
+      .replace(
+        "pub struct Open {",
+        `$&
+    #[cfg(target_os = "android")]
+    zip: Archive,`,
+      )
+      .replaceAll(
+        "Open {\n        server:",
+        `Open {
+        #[cfg(target_os = "android")]
+        zip: Archive::Ready,
+        server:`,
+      )
+      .replace("input.focused = true;", 'input.focused = !cfg!(target_os = "android");')
+      .replace("self.input.focused = true;", 'self.input.focused = !cfg!(target_os = "android");')
+      .replace(
+        "if start.is_empty() {",
+        `#[cfg(target_os = "android")]
+        let start = if o.local_zip() {
+            std::env::var("HOME").map(|home| format!("{home}/projects")).unwrap_or(start)
+        } else { start };
+        $&`,
+      )
+      .replace(
+        "impl Open {",
+        `#[cfg(target_os = "android")]
+enum Archive { Ready, Importing(std::sync::Arc<()>) }
+
+#[cfg(target_os = "android")]
+impl Open {
+    pub fn local_zip(&self) -> bool {
+        self.conn.as_ref().is_some_and(|s| std::env::var("OPENCODE_SERVER_URL").is_ok_and(|url|
+            s.base.trim_end_matches('/') == url.trim_end_matches('/')))
+    }
+
+    pub fn importing_zip(&self) -> bool { matches!(self.zip, Archive::Importing(_)) }
+
+    pub fn begin_zip(&mut self) -> Option<std::sync::Arc<()>> {
+        if !self.local_zip() || self.importing_zip() { return None; }
+        let token = std::sync::Arc::new(());
+        self.zip = Archive::Importing(token.clone());
+        self.suggest = Suggest::Closed;
+        self.input.focused = false;
+        Some(token)
+    }
+
+    pub fn end_zip(&mut self, token: &std::sync::Arc<()>) -> bool {
+        if !matches!(&self.zip, Archive::Importing(t) if std::sync::Arc::ptr_eq(t, token)) { return false; }
+        self.zip = Archive::Ready;
+        self.local_zip()
+    }
+}
+
+$&`,
+      ),
   )
 
   adapt("features/projects/src/host.rs", (src) =>
-    src.replace(
-      "pub type FileDialogDone =",
-      `#[cfg(target_os = "android")]
+    src
+      .replace(
+        "pub trait ProjectsHost: opencode_kernel::AppEnv + opencode_kernel::AppOverlays {",
+        `$&
+    #[cfg(target_os = "android")]
+    fn import_project_zip(&mut self, _tx: &mut Tx) {}`,
+      )
+      .replace(
+        "pub type FileDialogDone =",
+        `#[cfg(target_os = "android")]
 pub type FileDialogDone = Box<dyn FnOnce(&mut dyn ProjectsHost, Result<Option<serde_json::Value>, String>, &mut Tx) + Send>;
 #[cfg(not(target_os = "android"))]
 pub type FileDialogDone =`,
-    ),
+      ),
   )
   adapt("apps/desktop/src/workspace/projects.rs", (src) =>
-    src.replace(
-      "    tx.open_file(options, move |s: &mut App, result, tx| {",
-      `    #[cfg(target_os = "android")]
+    src
+      .replace(
+        "    fn before_open_project_dialog(&mut self) -> bool {",
+        `    #[cfg(target_os = "android")]
+    fn import_project_zip(&mut self, tx: &mut Tx) { crate::android::import_zip(self, tx); }
+
+$&`,
+      )
+      .replace(
+        "    tx.open_file(options, move |s: &mut App, result, tx| {",
+        `    #[cfg(target_os = "android")]
     tx.pick_file(options, move |s: &mut App, result, tx| {
         use std::io::Read;
         let handle = match result {
@@ -45,7 +116,7 @@ pub type FileDialogDone =`,
     });
     #[cfg(not(target_os = "android"))]
 $&`,
-    ),
+      ),
   )
   adapt("features/projects/src/import.rs", (src) =>
     src

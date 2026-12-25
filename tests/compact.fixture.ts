@@ -6,7 +6,7 @@ import compact from "../.opencode/plugins/early-compact"
 
 const home = process.env.OCM_TEST_HOME
 if (!home || home !== process.cwd()) throw Error("Isolated test directory required")
-const model = { providerID: "xingchi", id: "local-test" }
+const model = { providerID: "xingchi-2", id: "local-test" }
 let prompts = 0
 let runningTools = false
 let reads = 0
@@ -24,8 +24,8 @@ const host = await OpenCode.create({
     project: false,
     claude: false,
     content: JSON.stringify({
-      providers: { xingchi: provider },
-      model: "xingchi/local-test",
+      providers: { [model.providerID]: provider },
+      model: `${model.providerID}/${model.id}`,
       compaction: { auto: false, keep: { tokens: 100 } },
     }),
   },

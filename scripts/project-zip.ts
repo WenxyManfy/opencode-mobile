@@ -1,0 +1,81 @@
+// Reuse the exact Rust dependencies built for the Windows preview or Android client.
+import assert from "node:assert/strict"
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { android, llvm, root, sdk, target } from "./native"
+import { dirs, run, scratch } from "./tools"
+import versions from "../versions.json"
+
+const serial = Bun.argv[2]
+if (serial) assert.match(serial, /^emulator-\d+$/)
+const dep = join(root, "target", ...(serial ? ["desktop", target] : ["pc"]), "debug/deps")
+const libs = readdirSync(dep).filter((file) => {
+  const id = /^libbrowser_extensions-([0-9a-f]+)\.rlib$/.exec(file)?.[1]
+  if (!id) return false
+  const meta = join(dep, "../.fingerprint", `browser-extensions-${id}`, "lib-browser_extensions.json")
+  const { features, rustflags } = JSON.parse(readFileSync(meta, "utf8"))
+  return features.includes("install") && (!serial || rustflags.includes("-Clink-arg=-Wl,-z,defs"))
+})
+assert.equal(libs.length, 1, "Build the selected Desktop target first; check for stale artifacts")
+const dir = mkdtempSync(join(scratch, "ocm-zip-"))
+try {
+  const exe = serial ? "check-zip" : "check-zip.exe"
+  run([
+    "rustc",
+    `+${versions.rust}`,
+    "--edition=2024",
+    "-L",
+    `dependency=${dep}`,
+    "--extern",
+    `browser_extensions=${join(dep, libs[0])}`,
+    ...(serial
+      ? [
+          "-L",
+          `dependency=${join(root, "target/desktop/debug/deps")}`,
+          "--target",
+          target,
+          "-C",
+          `linker=${join(llvm, "clang.exe")}`,
+          "-C",
+          `link-arg=--target=${target}${android.min}`,
+          "-C",
+          "strip=symbols",
+        ]
+      : []),
+    "tests/project_zip.rs",
+    "-o",
+    join(dir, exe),
+  ])
+  dirs(join(dir, "demo-main"), join(dir, "src"), join(dir, "nested/.git"))
+  await Bun.write(join(dir, "demo-main/Пример.txt"), "Привет из Android\n")
+  await Bun.write(join(dir, "main.ts"), "export const answer = 42\n")
+  await Bun.write(join(dir, "src/app.ts"), "export function start() {}\n")
+  await Bun.write(join(dir, "nested/.git/config"), "[core]\n")
+  run(["jar", "cfM", "tree.zip", "demo-main"], dir)
+  run(["jar", "cfM0", "flat.zip", "main.ts", "src"], dir)
+  run(["jar", "cfM", "metadata.zip", "nested"], dir)
+  const broken = Buffer.from(await Bun.file(join(dir, "flat.zip")).arrayBuffer())
+  const pos = broken.indexOf("answer = 42")
+  assert.ok(pos > 0)
+  broken[pos] ^= 1
+  await Bun.write(join(dir, "bad.zip"), broken)
+  if (!serial) console.log(run([join(dir, exe)], dir))
+  else {
+    const port = Bun.argv[3] ?? "5037"
+    assert.match(port, /^\d+$/)
+    const adb = (...args: string[]) =>
+      run([process.env.OCM_ADB ?? join(sdk, "platform-tools/adb"), "-P", port, "-s", serial, ...args], dir)
+    assert.ok(["ro.kernel.qemu", "ro.boot.qemu"].some((k) => adb("shell", "getprop", k) === "1"))
+    const remote = adb("shell", "mktemp", "-d", "/data/local/tmp/ocm.XXXXXXXXXX")
+    assert.match(remote, /^\/data\/local\/tmp\/ocm\.[a-zA-Z0-9]+$/)
+    try {
+      adb("push", "-Z", exe, "tree.zip", "flat.zip", "metadata.zip", "bad.zip", `${remote}/`)
+      adb("shell", "chmod", "700", `${remote}/${exe}`)
+      console.log(adb("shell", `cd ${remote} && exec ./${exe}`))
+    } finally {
+      adb("shell", "rm", "-rf", remote)
+    }
+  }
+} finally {
+  rmSync(dir, { recursive: true, force: true })
+}

@@ -71,13 +71,15 @@ private object Core {
         val dirs = mapOf("HOME" to home.absolutePath, "XDG_DATA_HOME" to File(home,"data").absolutePath,
             "XDG_CONFIG_HOME" to File(home,"config").absolutePath,"XDG_CACHE_HOME" to File(home,"cache").absolutePath,
             "XDG_STATE_HOME" to File(home,"state").absolutePath,"TMPDIR" to cache.absolutePath,
-            "SHELL" to "/system/bin/sh", "PATH" to "/system/bin:/system/xbin")
+            "SHELL" to "/system/bin/sh") + Commands.environment(ctx.noBackupFilesDir, libraries)
         dirs.forEach { (key,value) -> Os.setenv(key,value,true) }
         Os.setenv("RUNE_DIRS_ROOT", File(home, "desktop").absolutePath, true)
         builder.environment().apply {
             remove("OPENCODE_SERVER_PASSWORD")
             remove("OPENCODE_SERVER_URL")
             putAll(dirs)
+            // A background tool must not wait forever for a terminal password prompt.
+            put("GIT_TERMINAL_PROMPT", "0")
             put("OCM_HOME",home.absolutePath)
             put("OPENCODE_RIPGREP_PATH", File(libraries, "librg.so").absolutePath)
             put("OCM_KEY_STDIN", "1")

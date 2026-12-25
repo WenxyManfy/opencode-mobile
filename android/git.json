@@ -1,0 +1,33 @@
+{
+  "version": "2.56.1",
+  "sources": [
+    {
+      "directory": "git",
+      "archive": "git-2.56.1.zip",
+      "url": "https://github.com/git/git.git",
+      "commit": "03b41523c576f26ad34085378717a0c1b287470f",
+      "sha256": "3bd21f3f605c3d010a020d704a34ab072ef6fb8971b4d825e30b2ead49ef90b9"
+    },
+    {
+      "directory": "curl",
+      "archive": "curl-8.24.0.zip",
+      "url": "https://github.com/curl/curl.git",
+      "commit": "e84766b621302deca6061aa5687a24e73bfaabbe",
+      "sha256": "e117ff58656f1a1fae69e9d36685560870013ad5fe666eb4bb57a17e67b11642"
+    },
+    {
+      "directory": "tls",
+      "archive": "mbedtls-3.6.8.zip",
+      "url": "https://github.com/Mbed-TLS/mbedtls.git",
+      "commit": "82e69999f91126589a28b70dd75b69fbcabe2711",
+      "sha256": "db527693de893aa3814c324bbe9c9d27358e679e7e3196ebdb1c41378c3c6544"
+    },
+    {
+      "directory": "tls/framework",
+      "archive": "mbedtls-framework.zip",
+      "url": "https://github.com/Mbed-TLS/mbedtls-framework.git",
+      "commit": "ced31491c5ec907a6be533512f19dc1779230ac1",
+      "sha256": "641b0b4674f7fc4ec1cc45f7d89385be0659b7fc3b9a5b85464acc90f1d8f0dc"
+    }
+  ]
+}

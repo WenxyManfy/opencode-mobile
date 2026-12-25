@@ -90,6 +90,8 @@ test("early compaction counts assistant steps, resumes a loaded chat and waits f
   expect(await replay([70, "failed", 100])).toHaveLength(1)
   expect(await replay([1, "switch", 3], 70)).toHaveLength(1)
   expect(await replay([90], 1, "other")).toHaveLength(0)
+  expect(await replay([90], 1, "xingchi-backup")).toHaveLength(0)
+  expect(await replay([70], 1, "xingchi-2")).toEqual([{ sessionID: "test", delivery: "steer", at: 70 }])
   expect(await replay([90], 1, "xingchi", "elsewhere")).toHaveLength(0)
 })
 
@@ -103,6 +105,9 @@ test("a restored Xingchi chat compacts before sending, including at 99 completed
     { sessionID: "test", delivery: "steer", at: 1 },
   ])
   expect(await replay(["before", 3], 99, "other")).toHaveLength(0)
+  expect(await replay(["before", 3], 99, "xingchi-2")).toEqual([
+    { sessionID: "test", delivery: "steer", at: 0 },
+  ])
   expect(await replay(["before", 3], 99, "xingchi", "project", 0, true)).toHaveLength(0)
 })
 

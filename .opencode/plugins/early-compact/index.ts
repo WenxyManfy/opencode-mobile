@@ -1,6 +1,8 @@
 import type { Plugin } from "@opencode/plugin"
 
 const limit = 70
+// The second configured Xingchi account uses a numeric provider suffix (e.g. xingchi-2).
+const xingchi = (id: string | undefined) => !!id && /^xingchi(?:-\d+)?$/.test(id)
 type Progress = { count: number; lastID?: string } | "pending" | "failed" | "skip"
 
 // A model response may end in a tool call. Count completed steps in each main session.
@@ -14,7 +16,7 @@ export default {
       const session = await ctx.session.get({ sessionID })
       return (
         session.location.directory === ctx.location.directory &&
-        session.model?.providerID === "xingchi" &&
+        xingchi(session.model?.providerID) &&
         !session.parentID
       )
     }
@@ -40,7 +42,7 @@ export default {
           for (const message of history) {
             if (
               message.type !== "assistant" ||
-              message.model.providerID !== "xingchi" ||
+              !xingchi(message.model.providerID) ||
               message.finish === undefined
             )
               continue

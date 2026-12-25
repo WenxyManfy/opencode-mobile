@@ -5,6 +5,8 @@ import { compile, output } from "./desktop"
 import { bundle, service } from "./bundle"
 import { dex } from "./dex"
 import { ripgrep } from "./ripgrep"
+import { androidGit } from "./git-android"
+import { gitSources, verifyGitSources } from "./git-sources"
 import { apk, dirs, ensure, platform, run, sha, signer, staging, tools, work } from "./tools"
 import { checkSources, signingCertificate, verify } from "./check"
 import versions from "../versions.json"
@@ -45,6 +47,10 @@ async function runtime() {
   // PackageManager installs ELF executables from lib/<abi>/lib*.so to nativeLibraryDir.
   copyFileSync(binary, join(libs, "libbun.so"))
   copyFileSync(await ripgrep(), join(libs, "librg.so"))
+  for (const file of await androidGit()) {
+    copyFileSync(file.path, join(file.name.endsWith(".so") ? libs : notices, file.name))
+  }
+  copyFileSync("android/git.json", join(staging, "assets/git.json"))
   const license = join(work, "bun-LICENSE.md")
   await getVerified(
     license,
@@ -154,6 +160,8 @@ for (const prior of new Set([previous, apk])) {
   if (existsSync(prior) && signingCertificate(prior) !== certificate)
     throw Error("Signing certificate changed. Existing APK retained; restore .keys/preview.jks")
 }
+console.log(`Git source kit: ${await gitSources()}`)
+await verifyGitSources(candidate, dirname(apk))
 copyFileSync(candidate, apk)
 await Bun.write(`${apk}.sha256`, `${await sha(apk)}  ${apk.split(/[\\/]/).at(-1)}\n`)
 console.log(`Verified preview: ${apk} (${(Bun.file(apk).size / 1048576).toFixed(1)} MiB)`)

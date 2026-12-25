@@ -93,7 +93,7 @@ try {
   try {
     const report = shell("am", "instrument", "-w", `${testPackage}/.StorageTest`)
     console.log(report)
-    assert.ok(report.includes("documents=verified") && report.includes("keystore=verified"))
+    for (const name of ["documents", "keystore", "git"]) assert.ok(report.includes(`${name}=verified`), name)
     assert.match(report, /INSTRUMENTATION_CODE: -1$/)
   } finally {
     assert.match(adb("uninstall", testPackage), /Success/)

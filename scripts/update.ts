@@ -13,6 +13,8 @@ import { root } from "./native"
 import { apk, dirs, run, sha, tools, work } from "./tools"
 import { checkSources, signingCertificate } from "./check"
 import current from "../versions.json"
+import git from "../android/git.json"
+import { sourceKit, verifyGitSources } from "./git-sources"
 
 const github = "https://github.com/anomalyco"
 const version = /^v?(\d+\.\d+\.\d+)$/
@@ -114,6 +116,8 @@ async function checkedUpdate(folder: string, previous?: string) {
   const certificate = signingCertificate(path)
   if (previous && existsSync(previous) && signingCertificate(previous) !== certificate)
     throw Error(`Update signed with a different certificate: ${path}`)
+  const files = run(["jar", "tf", path]).split(/\r?\n/)
+  if (files.includes("assets/git.json")) await verifyGitSources(path)
   return path
 }
 
@@ -187,6 +191,14 @@ async function update() {
   }
   const manifest = "android/AndroidManifest.xml"
   writeFileSync(join(cwd, manifest), incrementManifest(read(manifest), codes))
+  // Keep updates independent of the host Git version's archive format. Each
+  // worktree still verifies the inputs before building its own Android tools.
+  dirs(join(cwd, ".build"))
+  for (const item of git.sources) {
+    const path = join(work, item.archive)
+    if (existsSync(path) && (await sha(path)) === item.sha256)
+      copyFileSync(path, join(cwd, ".build", item.archive))
+  }
   step(cwd, [process.execPath, "install", "--ignore-scripts", ...(rehearsal ? ["--frozen-lockfile"] : [])])
   for (const task of ["test", "build", "check"]) step(cwd, [process.execPath, "run", task])
   // Make the new build easy to find without replacing the current preview or merging code.
@@ -194,7 +206,7 @@ async function update() {
   dirs(parent)
   const temp = mkdtempSync(join(parent, ".verified-"))
   try {
-    for (const name of [basename(apk), `${basename(apk)}.sha256`])
+    for (const name of [basename(apk), `${basename(apk)}.sha256`, sourceKit, `${sourceKit}.sha256`])
       copyFileSync(join(cwd, "releases", name), join(temp, name))
     // Rehearsals use a throwaway checkout with a separate test signing key.
     await checkedUpdate(temp, rehearsal ? join(cwd, "releases", basename(apk)) : apk)

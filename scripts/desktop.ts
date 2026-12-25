@@ -125,6 +125,10 @@ export function prepare(device = true) {
     ),
   )
   put(join(desktop, "apps/desktop/src/android.rs"), read(join(root, "android/desktop.rs")))
+  const androidModules = join(desktop, "apps/desktop/src/android")
+  mkdirSync(androidModules, { recursive: true })
+  put(join(androidModules, "project_zip.rs"), read(join(root, "android/project_zip.rs")))
+  put(join(androidModules, "import.rs"), read(join(root, "android/phone/import.rs")))
   documents(adapt)
   // Android has one SurfaceView, so it cannot use Desktop's multi-window loop. Get the same
   // persistent first window ID as the desktop launcher. An empty ID drops every tab/draft write.

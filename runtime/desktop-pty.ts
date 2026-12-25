@@ -108,7 +108,17 @@ function open(input: Input, id: number) {
       : { ANDROID_ROOT: "/system", ANDROID_DATA: "/data" }),
     // Android's /system/etc/mkshrc forces the full private path into the prompt. On a phone
     // it wraps over the command. Let mksh expand the working directory's name on each prompt.
-    ...(shell === "/system/bin/sh" ? { ENV: "/dev/null", PS1: "${PWD##*/} $ " } : {}),
+    ...(defaultShell === "/system/bin/sh"
+      ? {
+          GIT_EXEC_PATH: process.env.GIT_EXEC_PATH,
+          GIT_TEMPLATE_DIR: process.env.GIT_TEMPLATE_DIR,
+          GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
+          GIT_SSL_CAPATH: process.env.GIT_SSL_CAPATH,
+          GIT_PAGER: process.env.GIT_PAGER,
+          XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+          ...(shell === defaultShell ? { ENV: "/dev/null", PS1: "${PWD##*/} $ " } : {}),
+        }
+      : {}),
     ...input.env,
   }
   const clients = new Set<Client>()

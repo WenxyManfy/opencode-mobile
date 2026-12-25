@@ -5,6 +5,7 @@ import { realpathSync } from "node:fs"
 import { Database } from "bun:sqlite"
 import { readEndpoint } from "../../scripts/service"
 import { config, connectProvider, events, request } from "../chat-client"
+import { vcsCheck } from "../vcs-client"
 
 // Report the phase by exit code only. The test must never print a credential or a handshake.
 let stage = 11
@@ -47,6 +48,9 @@ try {
     } finally {
       stream.close()
     }
+    await vcsCheck(api, process.env.OCM_HOME!, (n) => {
+      stage = n
+    })
   }
   stage = 16
   assert.ok((await (await request(api, "credential")).text()).includes("local-test-key"))

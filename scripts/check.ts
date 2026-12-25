@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import versions from "../versions.json"
+import git from "../android/git.json"
+import binaries from "../android/git-binaries.json"
 import { android, llvm } from "./native"
 import { apk, dirs, run, sha, signer, staging, tools, work } from "./tools"
 import { service } from "./bundle"
@@ -127,6 +129,20 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   const app = `lib/${android.abi}/libopencode_mobile.so`
   const documents = `lib/${android.abi}/libproject_documents.so`
   const script = "assets/server.mjs"
+  const commands =
+    Number(versionCode) >= 10
+      ? Object.entries(binaries).map(([name, expected]) => ({
+          path: name.endsWith(".so") ? `lib/${android.abi}/${name}` : `assets/licenses/${name}`,
+          expected,
+        }))
+      : []
+  const executables = commands.filter((c) => c.path.endsWith(".so")).map((c) => c.path)
+  if (commands.length) {
+    assert.ok(entries.includes("assets/git.json"))
+    run(["jar", "xf", path, "assets/git.json", ...commands.map((c) => c.path)], dir)
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, "assets/git.json"), "utf8")), git)
+    for (const c of commands) assert.equal(await sha(join(dir, c.path)), c.expected, c.path)
+  }
   assert.ok(entries.includes(script) && !entries.includes("assets/runtime.mjs"))
   run(["jar", "xf", path, app, bin, search, documents, "classes.dex", "assets/versions.json", script], dir)
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "assets/versions.json"), "utf8")), versions)
@@ -141,6 +157,12 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     )
   }
   const desktop = readFileSync(join(dir, app))
+  if (commands.length) {
+    assert.ok(desktop.includes("directory-picker-zip"), "Missing project ZIP picker")
+    assert.ok(
+      desktop.includes("android-git-init") && desktop.includes("/api/vcs/init?location%5Bdirectory%5D="),
+    )
+  }
   for (const key of [
     "narrow-view-session",
     "narrow-tabs-trigger",
@@ -165,6 +187,21 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   assert.ok(!server.includes("local-test-key"), "Test provider found in packaged service")
   assert.equal(await sha(join(dir, bin)), android.bunSha256)
   const dex = readFileSync(join(dir, "classes.dex"))
+  if (commands.length) {
+    for (const token of [
+      "libgit.so",
+      "libgit_remote_http.so",
+      "git-upload-pack",
+      "git-receive-pack",
+      "git-remote-http",
+      "git-remote-https",
+      "GIT_EXEC_PATH",
+      "GIT_SSL_CAPATH",
+      "GIT_TEMPLATE_DIR",
+    ])
+      assert.ok(dex.includes(token), token)
+    assert.ok(server.includes("GIT_EXEC_PATH") && server.includes("GIT_SSL_CAPATH"))
+  }
   verifyViewBindings(join(dir, "classes.dex"), desktop)
   for (const cls of [
     "Ldev/ocmobile/app/preview/MainActivity;",
@@ -186,7 +223,7 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     "Ldev/rune/RuneActivity;",
   ])
     assert.ok(dex.includes(cls), cls)
-  for (const file of [bin, app, search, documents]) {
+  for (const file of [bin, app, search, documents, ...executables]) {
     const elf = run([join(llvm, "llvm-readelf"), "-hlWd", join(dir, file)])
     assert.match(elf, /Machine:\s+AArch64/)
     for (const [, name] of elf.matchAll(/\(NEEDED\)\s+Shared library: \[([^\]]+)\]/g)) {
@@ -201,7 +238,9 @@ export async function verify(path: string, compareBundle = false, folder = "veri
       segments.length && segments.every((l) => Number(l.trim().split(/\s+/).at(-1)) >= 16384),
       `ELF alignment: ${file}`,
     )
-    if (file === bin || file === search) assert.match(elf, /\/system\/bin\/linker64/)
+    if (file === bin || file === search || executables.includes(file))
+      assert.match(elf, /\/system\/bin\/linker64/)
+    if (executables.includes(file)) assert.match(elf, /\(FLAGS_1\).*\bPIE\b/)
   }
   const renamed = run([join(llvm, "llvm-nm"), "--dynamic", "--defined-only", join(dir, documents)])
   assert.match(renamed, /\bJava_dev_ocmobile_app_preview_ProjectDocuments_renameEntry\b/)
@@ -219,6 +258,8 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   console.log(
     "APK signature, alignment, manifest, DEX, Desktop controls, server, ABI, JNI and Bun digest verified",
   )
+  if (commands.length)
+    console.log(`Git ${git.version}: commands, HTTPS helper, licenses and VCS action verified`)
   return certificate
 }
 

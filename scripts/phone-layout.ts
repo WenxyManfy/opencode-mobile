@@ -181,7 +181,94 @@ export function phoneLayout(adapt: Adapt) {
       'return { ok: false, error: "rawModal.error.requestFailed" };',
     ],
   ])
+  patch("features/projects/src/remote_picker/view.rs", [
+    ["enum PickerAction {", "$&\n    ImportZip,"],
+    [
+      "PickerAction::Close => super::close(s, tx),",
+      "$&\n        PickerAction::ImportZip => s.import_project_zip(tx),",
+    ],
+    [`.key("directory-picker-header").w_full()`, `$&${listFocus}`],
+    [
+      'let path = row().key("directory-picker-path").w_full().gap(8.0).center_y().child(input);',
+      `$&
+    let path = if o.local_zip() {
+        let busy = o.importing_zip();
+        let zip = button(if busy { "ZIP…" } else { "ZIP" }, ButtonVariant::Neutral).disabled(busy);
+        path.child(ops.wire_action_btn(zip, PickerAction::ImportZip).build(k)
+            .key("directory-picker-zip").label("ZIP").min_h(40.0).focus_default(p))
+    } else { path };`,
+    ],
+  ])
   patch("plugins/review/init.js", [[`order: 10, kind: "tab"`, `$&, icon: "review"`]])
+  // Keep Desktop's source picker, diff renderer, asynchronous Review jobs and translations.
+  patch("features/review/src/lib.rs", [
+    ["pub mod mobile;", `$&\npub mod android_git {\n${view("git")}\n}`],
+    ["pub struct ReviewPane {", "$&\n    pub git_init: android_git::State,"],
+    ["sessions: HashMap::new(), empty_diffs:", "git_init: android_git::State::Ready, $&"],
+    ["pub enum ReviewJob {", "$&\n    CreateGit { session_id: String, base: String, dir: String },"],
+    [
+      "pub enum ReviewReply {",
+      "$&\n    CreatedGit { session_id: String, base: String, dir: String, result: Option<Result<(), WireError>> },",
+    ],
+    [
+      "Self::FolderLoaded { session_id, server_base, path, mode, generation, result } => f",
+      'Self::CreatedGit { .. } => f.write_str("CreatedGit"),\n            $&',
+    ],
+  ])
+  patch("features/review/src/engine.rs", [
+    [
+      "match job {",
+      `$&
+        ReviewJob::CreateGit { session_id, base, dir } => {
+            if server.base != base { return ReviewReply::CreatedGit { session_id, base, dir, result: None } }
+            let path = format!("/api/vcs/init?location%5Bdirectory%5D={}", opencode_search::query::percent_encode(&dir));
+            let result = server.write("POST", &path, None).await.map(|_| ());
+            ReviewReply::CreatedGit { session_id, base, dir, result: Some(result) }
+        }`,
+    ],
+    [
+      "match reply {",
+      `$&
+        ReviewReply::CreatedGit { session_id, base, dir, result } => {
+            crate::android_git::completed(host, &session_id, base, dir, result, tx);
+        }`,
+    ],
+  ])
+  patch("features/review/src/mobile/mod.rs", [
+    [
+      "else { empty_state(p, sr) }",
+      `else if sr.load.no_git() && sr.mode == crate::ChangeMode::Git {
+        col().w_full().grow(1.0).center().gap(12.0).px(16.0)
+            .child(text(t!("ui.sessionReviewV2.empty.noGit.title")).font(UI_MED).color(p.text).wrap())
+            .child(text(t!("ui.sessionReviewV2.empty.noGit.description")).font(UI).color(p.muted).wrap())
+            .child(crate::android_git::action(s, p, id))
+    } $&`,
+    ],
+  ])
+  patch("plugins/review/panel.js", [
+    ["function noGit(env) {", "function noGit(env, doc) {"],
+    ["main.push(noGit(env));", "main.push(noGit(env, doc));"],
+    [
+      /(function noGit\(env, doc\)[\s\S]*?mb: 4,\s*\}\),)/,
+      '$&\n            ui.diffView({ diff: doc, mode: "unified", w: "full" }),',
+    ],
+    ["gap: 16, pad: 24, pb: 160", "gap: 12, pad: 16, pb: 16"],
+  ])
+  patch("apps/desktop/src/plugin_host/native/diff/ui_view.rs", [
+    [
+      "let sr = review.session_for(&sid, live_review_base_of(&app.source));",
+      `$&
+        if is_bundled_review && file.is_none() && sr.is_some_and(|r| r.load.no_git()) {
+            return crate::review::android_git::action(app, &pal, &sid);
+        }`,
+    ],
+  ])
+  patch("apps/desktop/src/plugin_host/native/diff/versions.rs", [
+    [
+      /(pub\(crate\) fn (?:narrow|view)_version_impl\(app: &App, session: &str\) -> u64 \{\s*let mut h = std::hash::DefaultHasher::new\(\);)/g,
+      "$&\n    app.kernel.slots.get(&crate::review::REVIEW).git_init.hash(&mut h);",
+    ],
+  ])
   patch("features/plugin-boot/src/later.rs", [
     [
       'MOBILE_TAB_BUILTINS: &[&str] = &["review"]',

@@ -1,15 +1,17 @@
 // Test-only transport and local providers, shared by the PC and Android service checks.
 import assert from "node:assert/strict"
 export const model = { providerID: "mobile", id: "test-chat" }
+const checkpointProvider = {
+  name: "Local compaction test",
+  package: "@opencode/ai/providers/openai-compatible",
+  settings: { baseURL: "https://provider.example/v1", apiKey: "local-test-key" },
+  models: { "test-chat": { name: "Local checkpoint" } },
+}
 export const config = JSON.stringify({
   model: "mobile/test-chat",
   providers: {
-    xingchi: {
-      name: "Local compaction test",
-      package: "@opencode/ai/providers/openai-compatible",
-      settings: { baseURL: "https://provider.example/v1", apiKey: "local-test-key" },
-      models: { "test-chat": { name: "Local checkpoint" } },
-    },
+    xingchi: checkpointProvider,
+    "xingchi-2": checkpointProvider,
     mobile: {
       name: "Local test",
       package: "@opencode/ai/providers/openai-compatible",
@@ -197,9 +199,9 @@ export async function importCheck(api: Endpoint, id: string, directory: string) 
 
 // Import 99 completed steps through the real API. One request for a summary
 // must precede the new user message, which must still receive its own reply.
-export async function checkRestoredCompaction(api: Endpoint, directory: string) {
+export async function checkRestoredCompaction(api: Endpoint, directory: string, providerID = "xingchi") {
   const location = { directory }
-  const model = { providerID: "xingchi", id: "test-chat" }
+  const model = { providerID, id: "test-chat" }
   const session = (await (
     await request(api, "session", { title: "Local boundary test", location, model })
   ).json()) as { data: { id: string } }
@@ -244,7 +246,9 @@ export async function checkRestoredCompaction(api: Endpoint, directory: string) 
     ["user", "assistant"],
   )
   assert.ok(JSON.stringify(next[0]).includes(text) && JSON.stringify(next[1]).includes("Ответ получен"))
-  console.log("Restored 99-step chat: one completed compaction before the next prompt and reply")
+  console.log(
+    `Restored 99-step chat (${providerID}): one completed compaction before the next prompt and reply`,
+  )
 }
 
 export async function terminal(api: Endpoint, pty: string, commands: string) {

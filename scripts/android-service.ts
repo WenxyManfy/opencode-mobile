@@ -6,6 +6,8 @@ import { join } from "node:path"
 import { android } from "./native"
 import { sha, work } from "./tools"
 import { emulator } from "./emulator"
+import { gitHTTPS } from "./git-https"
+import pins from "../android/git.json"
 import { readEndpoint } from "./service"
 import {
   checkCatalog,
@@ -82,14 +84,20 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
   const pty = `experimental/persistent-pty/${term.data.id}`
   try {
     assert.equal(term.data.command, "/system/bin/sh")
-    await terminal(api, pty, "TEST_VAR=verified\recho $TEST_VAR-pty\r")
+    await terminal(
+      api,
+      pty,
+      "git --version\rgit --exec-path\rrg --version\rTEST_VAR=verified\recho $TEST_VAR-pty\r",
+    )
     const snapshot = await (await request(api, `${endpoint}/read`)).text()
     assert.ok(snapshot.includes("verified-pty"))
     assert.ok(snapshot.includes("Workspace $ "), "Expected the short Android shell prompt")
+    assert.ok(snapshot.includes(`git version ${pins.version}`) && snapshot.includes("ripgrep 16.0.0"))
+    assert.ok(snapshot.includes(`${home}/bin`), "Terminal must use the packaged Git helpers")
   } finally {
     await request(api, pty, undefined, "DELETE")
   }
-  console.log("PTY: authenticated WebSocket, /system/bin/sh, replay and close passed")
+  console.log("PTY: authenticated WebSocket, /system/bin/sh, git, rg, replay and close passed")
   const location = `location%5Bdirectory%5D=${encodeURIComponent(directory)}`
   await request(
     api,
@@ -101,7 +109,7 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
   console.log("Android ripgrep: agent glob, grep and read passed")
   await importCheck(api, id, directory)
   console.log("Desktop session export, import and imported session context passed")
-  await checkRestoredCompaction(api, directory)
+  await checkRestoredCompaction(api, directory, "xingchi-2")
   return id
 }
 
@@ -113,7 +121,8 @@ async function launch<T>(
   const args = [
     `cd ${home} && exec env HOME=${home} OCM_HOME=${home} TMPDIR=${home}`,
     ...["config", "data", "cache", "state"].map((name) => `XDG_${name.toUpperCase()}_HOME=${home}/${name}`),
-    "PATH=/system/bin:/system/xbin SHELL=/system/bin/sh OCM_KEY_STDIN=1 OCM_RESUME_SESSIONS=1",
+    "SHELL=/system/bin/sh OCM_KEY_STDIN=1 OCM_RESUME_SESSIONS=1",
+    `PATH=${home}/bin:/system/bin:/system/xbin GIT_EXEC_PATH=${home}/bin GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_PAGER=cat`,
     `OPENCODE_RIPGREP_PATH=${home}/librg.so`,
     "./libbun.so --no-env-file --no-install --preload ./provider.fixture.ts ./server.mjs",
   ]
@@ -216,6 +225,22 @@ try {
     [android.bunSha256, await sha(bundle), await sha(rg)],
   )
   assert.match(shell(`${home}/librg.so`, "--version"), /^ripgrep 16\.0\.0\b/)
+  shell("mkdir", `${home}/bin`)
+  for (const lib of ["libgit.so", "libgit_remote_http.so"]) {
+    const source = join(dir, "lib", android.abi, lib)
+    adb("push", "-Z", source, `${home}/${lib}`)
+    shell("chmod", "700", `${home}/${lib}`)
+    assert.equal(shell("sha256sum", `${home}/${lib}`).split(" ")[0], await sha(source))
+  }
+  for (const [name, lib] of Object.entries({
+    git: "libgit.so",
+    "git-remote-http": "libgit_remote_http.so",
+    "git-remote-https": "libgit_remote_http.so",
+    rg: "librg.so",
+    bun: "libbun.so",
+  }))
+    shell("ln", "-s", `${home}/${lib}`, `${home}/bin/${name}`)
+  await gitHTTPS(command, home)
   const key = randomBytes(32)
   const directory = `${home}/projects/Workspace`
   const id = await launch(home, key, (api) => exercise(api, directory))

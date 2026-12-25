@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.DocumentsContract.Root;
+import dev.ocmobile.app.preview.Commands;
 import dev.ocmobile.app.preview.ProviderKey;
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -195,7 +196,9 @@ public final class StorageTest extends Instrumentation {
                 env.put("OCM_KEY_STDIN", "1");
                 env.put("OPENCODE_RIPGREP_PATH", libs + "/librg.so");
                 env.put("SHELL", "/system/bin/sh");
-                env.put("PATH", "/system/bin:/system/xbin");
+                env.putAll(Commands.INSTANCE.environment(scratch.toFile(), libs));
+                env.put("GIT_TERMINAL_PROMPT", "0");
+                env.put("OCM_RESUME_SESSIONS", "1");
                 for (String dir : new String[]{"config", "data", "cache", "state"})
                     env.put("XDG_" + dir.toUpperCase(java.util.Locale.ROOT) + "_HOME", new File(home, dir).getPath());
                 builder.redirectError(new File("/dev/null")).redirectOutput(new File("/dev/null"));
@@ -222,6 +225,7 @@ public final class StorageTest extends Instrumentation {
             try {
                 credentials(app, temp);
                 report.putString("keystore", "verified");
+                report.putString("git", "verified");
             } finally {
                 try (Stream<Path> paths = Files.walk(temp)) {
                     for (Path path : paths.sorted(Comparator.reverseOrder()).toArray(Path[]::new)) Files.delete(path);

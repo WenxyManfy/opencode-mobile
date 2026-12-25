@@ -8,6 +8,7 @@ import { verify } from "./check"
 import { paired, reference } from "./paired"
 import versions from "../versions.json"
 import pkg from "../package.json"
+import { sourceKit, verifyGitSources } from "./git-sources"
 
 type Capture = {
   name: string
@@ -43,6 +44,13 @@ try {
   dirs(join(temp, "android"))
   for (const path of [apk, `${apk}.sha256`]) copyFileSync(path, join(temp, basename(path)))
   assert.equal(await sha(join(temp, basename(apk))), digest)
+  const sources = versionCode >= 10 ? sourceKit : undefined
+  let sourcesSha256: string | undefined
+  if (sources) {
+    for (const name of [sources, `${sources}.sha256`])
+      copyFileSync(join(dirname(apk), name), join(temp, name))
+    sourcesSha256 = (await verifyGitSources(join(temp, basename(apk)))).digest
+  }
   const frames = []
   const pairs = []
   const unique = new Set<string>()
@@ -86,6 +94,8 @@ try {
     apk: basename(apk),
     sha256: digest,
     certificate,
+    sources,
+    sourcesSha256,
     captures: frames,
   }
   await Bun.write(join(temp, "android.json"), JSON.stringify(report, null, 2) + "\n")
@@ -105,7 +115,7 @@ try {
 label,figcaption>a{display:block;margin-top:10px;font-size:14px}input{accent-color:#98ccfc}body:has(#current:checked) .previous{display:none}figure:target{outline:2px solid #98ccfc;outline-offset:6px;scroll-margin:12px}
 </style></head><body><header><h1>OpenCode ${versions.opencode} · Android ${pkg.version} Preview</h1>
 <p>${escape(device)}. Снимков установленного приложения: ${frames.length}. Нажмите на снимок, чтобы открыть оригинал. В переписке использован локальный тестовый провайдер.</p>
-<nav>${pairs.length ? '<a href="compare.html">Сравнить с Windows</a>' : ""}<a href="${basename(apk)}">APK для ARM64</a><a href="${basename(apk)}.sha256">SHA-256</a><a href="android.json">Данные снимков и сборок</a></nav>
+<nav>${pairs.length ? '<a href="compare.html">Сравнить с Windows</a>' : ""}<a href="${basename(apk)}">APK для ARM64</a><a href="${basename(apk)}.sha256">SHA-256</a>${sources ? `<a href="${sources}">Исходники Git и библиотек</a>` : ""}<a href="android.json">Данные снимков и сборок</a></nav>
 ${current < frames.length ? `<label><input type="checkbox" id="current"> Только сборка ${versionCode} (${current} из ${frames.length})</label>` : ""}</header>
 <main>${cards.join("\n")}</main></body></html>\n`,
   )

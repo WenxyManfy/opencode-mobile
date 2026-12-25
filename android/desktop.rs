@@ -4,6 +4,13 @@ use super::{
 };
 use rune::AppSpec;
 
+mod project_zip;
+mod import;
+
+pub(crate) fn import_zip(s: &mut App, tx: &mut rune::Tx) {
+    import::pick(s, tx);
+}
+
 pub(crate) fn intercepts_back(s: &App) -> bool {
     super::keys::covers_input(s)
         || s.settings_open()

@@ -1,0 +1,7 @@
+{
+  "libgit.so": "5e019113b53b0b190eb6dc98e26a2cf9c4aa787464902c685d7de0bd9ec3e4e4",
+  "libgit_remote_http.so": "d7bdf3101bc24bafededd289081781ebddb760d28bc8b842eef1b1420c7a75bd",
+  "Git.txt": "5b2198d1645f767585e8a88ac0499b04472164c0d2da22e75ecf97ef443ab32e",
+  "curl.txt": "82f2f4427d6545ee5aaac4f0b80428da6cc8ba41c2cf5da3a03680ec327b9681",
+  "MbedTLS.txt": "9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b"
+}

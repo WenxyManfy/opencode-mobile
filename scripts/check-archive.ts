@@ -4,6 +4,7 @@ import { readdirSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import pkg from "../package.json"
 import { signingCertificate } from "./check"
+import { verifyGitSources } from "./git-sources"
 import { apk, sha, tools, run } from "./tools"
 
 const version = Bun.argv[2] ?? pkg.version
@@ -21,6 +22,12 @@ assert.match(info, /^package: name='dev\.ocmobile\.app\.preview'/m)
 assert.ok(info.includes(`versionCode='${report.versionCode}' versionName='${version}-preview'`))
 
 const gallery = await Bun.file(join(dir, "index.html")).text()
+if (report.versionCode >= 10) {
+  const source = await verifyGitSources(archived)
+  assert.equal(source.name, report.sources)
+  assert.equal(source.digest, report.sourcesSha256)
+  assert.ok(gallery.includes(`href="${report.sources}"`))
+}
 const hashes = new Set<string>()
 const references = new Set<string>()
 let current = 0
