@@ -186,6 +186,12 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   assert.ok(!server.includes("local-test-key"), "Test provider found in packaged service")
   assert.equal(await sha(join(dir, bin)), android.bunSha256)
   const dex = readFileSync(join(dir, "classes.dex"))
+  if (Number(versionCode) >= 11) {
+    assert.ok(desktop.includes("directory-picker-zip-error"), "Missing inline ZIP error")
+    assert.ok(desktop.includes("projects/Workspace"), "Missing shared workspace path")
+    assert.ok(desktop.includes("Files in this rewind:"), "Missing confirmed rewind count")
+    assert.ok(dex.includes("OpenCode · Documents") && dex.includes("legacy"), "Missing legacy documents")
+  }
   if (commands.length) {
     for (const token of [
       "libgit.so",

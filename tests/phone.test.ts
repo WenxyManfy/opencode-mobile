@@ -4,8 +4,9 @@ import { join } from "node:path"
 import { runInNewContext } from "node:vm"
 import { phoneLayout } from "../scripts/phone-layout"
 import { documents } from "../scripts/documents"
-import { wordmark } from "../scripts/dex"
+import { preserveHiddenKeyboard, wordmark } from "../scripts/dex"
 import { root } from "../scripts/native"
+import { kotlin } from "../scripts/tools"
 
 test("Desktop's eight wordmark paths keep their individual contours", () => {
   const source = wordmark()
@@ -14,6 +15,15 @@ test("Desktop's eight wordmark paths keep their individual contours", () => {
   expect(source.match(/close\(\)/g)).toHaveLength(15)
   expect(source).toContain("moveTo(18f, 12f); lineTo(6f, 12f); lineTo(6f, 30f)")
   expect(source).toContain("lineTo(198f, 0f); lineTo(204f, 0f)")
+})
+
+test("rotation respects a dismissed keyboard and a new tap can show it again", () => {
+  const view = preserveHiddenKeyboard(readFileSync(join(kotlin, "dev/rune/RuneView.kt"), "utf8"))
+  expect(view).toContain("newConfig.orientation != screenOrientation")
+  expect(view).toContain("rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false")
+  expect(view).toContain("MotionEvent.ACTION_DOWN) keyboardDisplay = KeyboardDisplay.FollowFocus")
+  expect(view).toContain("KeyboardDisplay.FollowFocus && !imm.showSoftInput(this, 0)")
+  expect(view).toContain("accessibilityManager?.isTouchExplorationEnabled != true")
 })
 
 test("Android view edits apply once per file to the pinned Desktop", () => {
@@ -33,10 +43,62 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   expect(files.get("apps/desktop/src/shell/view/titlebar.rs")).toContain("s.automations_shown(),")
   const folder = files.get("features/projects/src/remote_picker/view.rs")!
   expect(folder).toContain('key("directory-picker-zip")')
+  expect(folder).toContain('key("directory-picker-zip-error")')
+  const policy = files.get("crates/browser-policy/src/local_fs/unix.rs")!
+  expect(policy).toContain("let anchor = home.as_deref()")
+  expect(policy).toContain("walked[anchor.len()..]")
+  expect(policy).toContain("libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY")
+  expect(folder).toContain("wire_nav_btn(chip, to).build(k).shrink().min_w(0.0)")
+  expect(files.get("apps/desktop/src/workspace/lifecycle/launch/onboarding.rs")).toContain(
+    'join("projects/Workspace")',
+  )
   expect(folder).toContain("if o.local_zip()")
   expect(folder).toContain("PickerAction::ImportZip => s.import_project_zip(tx)")
+  const inventory = files.get("apps/desktop/src/plugin_host/runtime/sidecar/fetch.rs")!
+  expect(inventory).toContain("if is_local && server.android_embedded()")
+  expect(inventory).toContain('join("projects/Workspace")')
+  expect(inventory).toContain("if home_dir.as_deref() == Some(dir.as_str()) { continue; }")
+  const http = files.get("crates/opencode-kit/src/client/http/native.rs")!
+  expect(http).toContain('if method == "GET" { timeout.map(|t| self.android_read_timeout(path, t)) }')
+  expect(http).toContain("remaining <= normal || !self.android_embedded()")
+  const pty = files.get("crates/opencode-kit/src/persistent_pty.rs")!
+  expect(pty).toContain("self.terminal_create_boxed(session_id, input, Duration::from_secs(15)).await")
+  expect(pty.match(/write_within\("POST", &path, Some\(body\), timeout\)/g)).toHaveLength(1)
+  expect(files.get("features/terminal-surface/src/calls.rs")).toContain(
+    "srv.terminal_create_boxed(session, &create, timeout)",
+  )
+  const calls = files.get("features/terminal-surface/src/calls.rs")!
+  expect(calls.match(/map_err\(\|e\| terminal_error\(srv, e\)\)/g)).toHaveLength(2)
+  expect(calls).toContain("!srv.android_embedded() || !error.transient()")
+  expect(calls).toContain("if !inline {")
+  expect(calls).toContain("previous_ended = !order.is_empty() && have.is_empty()")
+  expect(calls).toContain(
+    "result.as_ref().is_ok_and(|list| !list.iter().any(|t| t.status == PtyStatus::Running))",
+  )
+  expect(calls).toContain("ops::active_terminal_workspace_key(host).as_deref() == Some(ws_key)")
+  const rewind = files.get("apps/desktop/src/session/timeline/rewind.rs")!
+  expect(rewind).toContain('if ty == "session.revert.staged"')
+  expect(rewind).toContain("undo.session != sid || undo.server != s.rewind_server()")
+  expect(rewind).toContain('let Some(files) = revert["files"].as_array() else { return }')
+  expect(rewind).toContain("status_toast::update_id(s, updated.id, updated,")
+  expect(files.get("features/history/src/rewind/mod.rs")).toContain(
+    "*attempt == undo.attempt && message == target && revert.expected().is_none()",
+  )
+  expect(files.get("apps/desktop/src/shell/chrome/status_toast.rs")).toContain("Возврат к сообщению")
+  const narrowTerminal = files.get("features/terminal-surface/src/narrow.rs")!
+  expect(narrowTerminal).toContain("ops.failed_pane(p, &state.wk, size)")
+  expect(narrowTerminal).toContain("grid::render_narrow_terminal_pane(self, p, wk, None, size,")
+  expect(narrowTerminal).not.toContain(".help_keys(")
+  expect(files.get("features/terminal-surface/src/grid/shell.rs")).toContain(
+    "text(d.to_owned()).font(UI_SMALL).color(p.faint).w_full().wrap()",
+  )
   expect(files.get("features/review/src/lib.rs")).toContain('key("android-git-init")')
   expect(files.get("features/review/src/engine.rs")).toContain("server.android_init_git(")
+  const changes = files.get("crates/opencode-code-view/src/data/review.rs")!
+  expect(changes).toContain("scope == ReviewFetchScope::Full && server.android_embedded()")
+  expect(changes.match(/&untracked=\{untracked\}&context=/g)).toHaveLength(2)
+  expect(files.get("features/review/src/focus.rs")).toContain("!sr.narrow.is_open(path)")
+  expect(files.get("apps/desktop/src/plugin_host/native/diff.rs")).toContain("sr.defer_focus(path, None,")
   const vcs = readFileSync(join(root, "android/phone/vcs_client.rs"), "utf8")
   expect(vcs.match(/"POST"/g)).toHaveLength(1)
   expect(vcs).toContain("/api/vcs/init?{query}")
@@ -90,6 +152,8 @@ test("ZIP import is limited to the local service and stays bound to the originat
   expect(picker).toContain('std::env::var("OPENCODE_SERVER_URL")')
   expect(picker).toContain("std::sync::Arc::ptr_eq(t, token)")
   expect(picker).toContain('format!("{home}/projects")')
+  expect(picker).toContain("o.home = home.clone()")
+  expect(picker).toContain("error.map_or(Archive::Ready, Archive::Failed)")
   expect(picker).toContain('self.input.focused = !cfg!(target_os = "android")')
   expect(files.get("features/projects/src/host.rs")).toContain("fn import_project_zip(")
   expect(files.get("apps/desktop/src/workspace/projects.rs")).toContain(

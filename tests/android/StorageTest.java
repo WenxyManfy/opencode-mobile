@@ -19,6 +19,7 @@ import java.io.FileNotFoundException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -72,9 +73,13 @@ public final class StorageTest extends Instrumentation {
         require("android.permission.MANAGE_DOCUMENTS".equals(provider.readPermission));
         require(provider.readPermission.equals(provider.writePermission));
         try (Cursor c = resolver.query(DocumentsContract.buildRootsUri(authority), null, null, null, null)) {
-            require(c.getCount() == 1 && c.moveToFirst());
+            require(c.moveToFirst());
             require("projects".equals(c.getString(c.getColumnIndexOrThrow(Root.COLUMN_DOCUMENT_ID))));
             require("OpenCode".equals(c.getString(c.getColumnIndexOrThrow(Root.COLUMN_TITLE))));
+            if (c.moveToNext()) {
+                require("legacy".equals(c.getString(c.getColumnIndexOrThrow(Root.COLUMN_DOCUMENT_ID))));
+                require(!c.moveToNext());
+            }
         }
         stage = "project creation";
         String name = "Проект-" + UUID.randomUUID();
@@ -165,6 +170,85 @@ public final class StorageTest extends Instrumentation {
         }
     }
 
+    private static Uri child(ContentResolver resolver, String authority, String parent, String name) {
+        Uri list = DocumentsContract.buildChildDocumentsUri(authority, parent);
+        try (Cursor c = resolver.query(list, null, null, null, null)) {
+            while (c.moveToNext()) {
+                if (!name.equals(c.getString(c.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)))) continue;
+                String id = c.getString(c.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID));
+                require(id.equals(parent + "/" + name));
+                return DocumentsContract.buildDocumentUri(authority, id);
+            }
+        }
+        throw new IllegalStateException("Missing document");
+    }
+
+    private void legacyDocuments(Context app) throws Exception {
+        stage = "existing Desktop project";
+        String authority = app.getPackageName() + ".projects";
+        ContentResolver resolver = app.getContentResolver();
+        Path desktop = app.getFilesDir().toPath().resolve("desktop");
+        Path old = desktop.resolve("Documents");
+        boolean makeDesktop = !Files.exists(desktop, LinkOption.NOFOLLOW_LINKS);
+        if (makeDesktop) Files.createDirectory(desktop);
+        require(Files.isDirectory(desktop, LinkOption.NOFOLLOW_LINKS));
+        boolean makeDocs = !Files.exists(old, LinkOption.NOFOLLOW_LINKS);
+        if (makeDocs) Files.createDirectory(old);
+        require(Files.isDirectory(old, LinkOption.NOFOLLOW_LINKS));
+        Path dir = Files.createTempDirectory(old, "Старый проект ");
+        Path file = dir.resolve("Пример.txt");
+        Path link = dir.resolve("link");
+        String parent = "legacy/" + dir.getFileName();
+        try {
+            Files.write(file, "До обновления\n".getBytes(UTF_8));
+            try (Cursor c = resolver.query(DocumentsContract.buildRootsUri(authority), null, null, null, null)) {
+                require(c.getCount() == 2 && c.moveToLast());
+                require("legacy".equals(c.getString(c.getColumnIndexOrThrow(Root.COLUMN_DOCUMENT_ID))));
+            }
+            Uri root = DocumentsContract.buildDocumentUri(authority, "legacy");
+            Uri main = DocumentsContract.buildDocumentUri(authority, "projects");
+            Uri listed = child(resolver, authority, "legacy", dir.getFileName().toString());
+            Uri doc = child(resolver, authority, DocumentsContract.getDocumentId(listed), "Пример.txt");
+            Uri workspace = child(resolver, authority, "projects", "Workspace");
+            checkActions(resolver, workspace, false, false);
+            checkActions(resolver, root, false, false);
+            require(DocumentsContract.isChildDocument(resolver, root, doc));
+            require(!DocumentsContract.isChildDocument(resolver, main, doc));
+            stage = "legacy document round trip";
+            verify(resolver, doc, "До обновления\n");
+            stage = "copy from old project into Workspace";
+            Uri copy = DocumentsContract.createDocument(resolver, workspace, "text/plain", "Копия-" + UUID.randomUUID() + ".txt");
+            require(copy != null);
+            try {
+                try (InputStream in = resolver.openInputStream(doc); OutputStream out = resolver.openOutputStream(copy, "wt")) {
+                    byte[] bytes = new byte[1024];
+                    for (int n; (n = in.read(bytes)) != -1;) out.write(bytes, 0, n);
+                }
+                require(DocumentsContract.isChildDocument(resolver, main, copy));
+                require(!DocumentsContract.isChildDocument(resolver, root, copy));
+                write(resolver, doc, "wt", "Из Файлов\n");
+                require(Arrays.equals(Files.readAllBytes(file), "Из Файлов\n".getBytes(UTF_8)));
+                verify(resolver, copy, "До обновления\n");
+            } finally {
+                require(DocumentsContract.deleteDocument(resolver, copy));
+            }
+            stage = "legacy directory boundary";
+            Files.createSymbolicLink(link, desktop);
+            Uri alias = DocumentsContract.buildDocumentUri(authority, parent + "/link/Documents/" + dir.getFileName() + "/Пример.txt");
+            require(!DocumentsContract.isChildDocument(resolver, root, alias));
+            try (Cursor c = resolver.query(DocumentsContract.buildChildDocumentsUri(authority, parent), null, null, null, null)) {
+                require(c.getCount() == 1 && c.moveToFirst());
+                require("Пример.txt".equals(c.getString(c.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME))));
+            }
+        } finally {
+            Files.deleteIfExists(link);
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(dir);
+            if (makeDocs) Files.deleteIfExists(old);
+            if (makeDesktop) Files.deleteIfExists(desktop);
+        }
+    }
+
     private void credentials(Context app, Path scratch) throws Exception {
         stage = "isolated provider profile";
         File home = Files.createDirectory(scratch.resolve("profile")).toFile().getCanonicalFile();
@@ -221,6 +305,11 @@ public final class StorageTest extends Instrumentation {
             Context app = getTargetContext();
             documents(app);
             report.putString("documents", "verified");
+            if (app.getPackageManager().getPackageInfo(app.getPackageName(), 0).getLongVersionCode() >= 11) {
+                legacyDocuments(app);
+                report.putString("legacy", "verified");
+                report.putString("copy", "verified");
+            }
             Path temp = Files.createTempDirectory(app.getCacheDir().toPath(), "ocm-check-").toRealPath();
             try {
                 credentials(app, temp);

@@ -5,7 +5,7 @@ use rune::{FileDialogOptions, Tx};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn message(error: Error) -> &'static str {
+fn message(error: &Error) -> &'static str {
     let ru = opencode_i18n::locale().id() == "ru";
     match error {
         Error::Read if ru => {
@@ -62,16 +62,18 @@ pub(super) fn pick(s: &mut App, tx: &mut Tx) {
 }
 
 fn finish(s: &mut App, token: &Arc<()>, result: Result<Option<PathBuf>, Error>, tx: &mut Tx) {
+    let error = result.as_ref().err().map(message);
     let current = ProjectsHost::remote_picker_mut(s)
         .open_mut()
-        .is_some_and(|o| o.end_zip(token));
+        .is_some_and(|o| o.end_zip(token, error));
     match result {
         Ok(Some(path)) if current => {
             remote_picker::navigate(s, path.to_string_lossy().into_owned(), tx)
         }
         Ok(Some(path)) => ProjectsHost::toast_say(s, "ZIP", &path.to_string_lossy()),
         Ok(None) => {}
-        Err(error) => ProjectsHost::toast_fail(s, "ZIP", message(error)),
+        Err(_) if current => {} // The picker owns this error until retry, navigation or dismissal.
+        Err(error) => ProjectsHost::toast_say(s, "ZIP", message(&error)),
     }
     tx.instant();
 }

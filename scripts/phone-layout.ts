@@ -131,6 +131,37 @@ export function phoneLayout(adapt: Adapt) {
   patch("apps/desktop/src/shell/view/splash.rs", [
     ["fn should_show(s: &App) -> bool {", '$&\n    !cfg!(target_os = "android") &&'],
   ])
+  // Android grants traversal through / and /data but the app UID cannot open either for
+  // directory reads. MainActivity sets HOME to the canonical, app-owned filesDir. Anchor only
+  // strict walks inside that directory there; preserve the original per-component checks,
+  // physical root requirement and symlink rejection all the way through the project path.
+  patch("crates/browser-policy/src/local_fs/unix.rs", [
+    [
+      'let root_c = CString::new("/").map_err(|_| LocalPathError::UnsafePath)?;\n    // SAFETY: constant NUL-terminated path "/".\n    let root_fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };',
+      `let home = std::env::var("HOME").ok().filter(|dir| {
+        alias_hops.is_none() && dir.starts_with('/') && !dir.ends_with('/') &&
+        (walked == *dir || walked.strip_prefix(dir.as_str()).is_some_and(|tail| tail.starts_with('/')))
+    });
+    let anchor = home.as_deref().unwrap_or("/");
+    let root_c = CString::new(anchor).map_err(|_| LocalPathError::UnsafePath)?;
+    // SAFETY: root_c is a live NUL-terminated CString. Never follow a substituted filesDir.
+    let root_fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC) };`,
+    ],
+    ["let segs: Vec<&str> = walked.split('/')", "let segs: Vec<&str> = walked[anchor.len()..].split('/')"],
+    [
+      'return Ok((VerifiedLocalPath { path: "/".into(), is_dir: true, is_file: false }, held));',
+      "return Ok((VerifiedLocalPath { path: anchor.into(), is_dir: true, is_file: false }, held));",
+    ],
+  ])
+  // The service, Android's document provider and the first Desktop draft share one folder.
+  // Existing sessions still have their original directory, regardless of the user's locale.
+  patch("apps/desktop/src/workspace/lifecycle/launch/onboarding.rs", [
+    [
+      'documents_dir().map(|d| d.join(opencode_i18n::t!("desktop.onboarding.defaultProject")))',
+      'std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("projects/Workspace"))',
+    ],
+    ["fn documents_dir() -> Option<PathBuf> {", "#[allow(dead_code)]\n$&"],
+  ])
   patch("features/narrow/src/machine.rs", [
     [
       "width < BREAKPOINT || (touch && height",
@@ -152,6 +183,173 @@ export function phoneLayout(adapt: Adapt) {
     ["bar.trailing_padding(if items.is_some() { 8.0 } else { 8.0 + 6.0 })", "bar.trailing_padding(6.0)"],
   ])
   const view = (name: string) => readFileSync(join(root, `android/phone/${name}.rs`), "utf8").trimEnd()
+  // Desktop offers Undo immediately. Only confirm the file count when the existing
+  // rewind machine has accepted the matching session event, before or after HTTP.
+  patch("features/history/src/rewind/mod.rs", [
+    [
+      "impl RewindState {",
+      `$&
+    pub fn android_matches_rewind(&self, undo: &UndoRewind, target: &str) -> bool {
+        let Some(revert) = self.get_session(&undo.server, &undo.session) else { return false };
+        match &revert.state {
+            State::Running { attempt, operation: Operation::Rewind { message, .. }, echoed: true, .. }
+            | State::Restored { attempt, boundary: message, .. } => {
+                *attempt == undo.attempt && message == target && revert.expected().is_none()
+            }
+            _ => false,
+        }
+    }`,
+    ],
+  ])
+  patch("apps/desktop/src/session/timeline/rewind.rs", [
+    [
+      "split::ready_module(s).and_then(|m| (m.rewind_landed)(s, ty, data, sid))",
+      `let next = $&;
+    if ty == "session.revert.staged" { android_rewind_result(s, data, sid); }
+    next`,
+    ],
+    [/$/, "\n" + view("rewind") + "\n"],
+  ])
+  patch("apps/desktop/src/shell/chrome/status_toast.rs", [
+    [
+      'Entry::new(opencode_i18n::t!("session.rewind.toast.title"), None, false)',
+      `Entry::new(match opencode_i18n::locale().id() {
+            "ru" => "Возврат к сообщению",
+            "en" => "Rewinding conversation",
+            _ => opencode_i18n::t!("session.rewind.toast.title"),
+        }, None, false)`,
+    ],
+  ])
+  // On Android the embedded server already loads global plugins in Workspace. Loading a
+  // second cold Location for the private filesDir competes with the restored session.
+  // This relies on runtime/server.ts keeping executable project configuration disabled.
+  patch("apps/desktop/src/plugin_host/runtime/sidecar/fetch.rs", [
+    [
+      "let mut retry_idx = if managed",
+      `let home_dir = if is_local && server.android_embedded() {
+        home_dir.map(|home| Path::new(&home).join("projects/Workspace").to_string_lossy().into_owned())
+    } else { home_dir };
+    $&`,
+    ],
+    [
+      "for dir in project_dirs.iter().take(64) {",
+      `$&
+        if home_dir.as_deref() == Some(dir.as_str()) { continue; }`,
+    ],
+  ])
+  patch("crates/opencode-kit/src/client/http/native.rs", [
+    [
+      "let url = self.endpoint_url(path);",
+      `let timeout = if method == "GET" { timeout.map(|t| self.android_read_timeout(path, t)) } else { timeout };
+        $&`,
+    ],
+    [/$/, "\n" + view("startup") + "\n"],
+  ])
+  // Grant the worker a longer first launch only. A plugin's synchronous Terminal:Create
+  // still uses the regular deadline. Never replay a POST that may have created a shell.
+  patch("crates/opencode-kit/src/persistent_pty.rs", [
+    [
+      "self.terminal_create_boxed(session_id, input).await",
+      "self.terminal_create_boxed(session_id, input, Duration::from_secs(15)).await",
+    ],
+    [
+      "fn terminal_create_boxed<'a>(&'a self, session_id: &'a str, input: &'a TerminalCreate)",
+      "pub fn terminal_create_boxed<'a>(&'a self, session_id: &'a str, input: &'a TerminalCreate, timeout: Duration)",
+    ],
+    [
+      'let res = self.write("POST", &path, Some(body)).await;',
+      'let res = self.write_within("POST", &path, Some(body), timeout).await;',
+    ],
+  ])
+  patch("features/terminal-surface/src/calls.rs", [
+    [
+      "/// The server's part of [`list`], off the UI thread.",
+      `fn terminal_error(srv: &Server, error: opencode_kit::wire_error::WireError) -> String {
+    if !srv.android_embedded() || !error.transient() { return error.to_string(); }
+    if opencode_i18n::locale().id() == "ru" {
+        "Локальная служба не ответила. Повторите попытку через несколько секунд.".to_owned()
+    } else {
+        "The local service did not respond. Try again in a few seconds.".to_owned()
+    }
+}
+
+$&`,
+    ],
+    [
+      "srv.terminal_list(session).await.map_err(|e| e.to_string())",
+      "srv.terminal_list(session).await.map_err(|e| terminal_error(srv, e))",
+    ],
+    // A saved tab is not proof that its process survived. Only announce a loss after the
+    // same local service has successfully listed an empty workspace on the active route.
+    [
+      "let (tabs, failure) = match (result, srv) {",
+      `let previous_ended = !order.is_empty() && have.is_empty()
+        && srv.as_ref().is_some_and(|server| server.android_embedded())
+        && result.as_ref().is_ok_and(|list| !list.iter().any(|t| t.status == PtyStatus::Running));
+    $&`,
+    ],
+    [
+      `    tx.instant();
+}
+
+/// The terminal the server started joins`,
+      `    if previous_ended && host.is_checked_out_server_routed()
+        && ops::active_terminal_workspace_key(host).as_deref() == Some(ws_key) {
+        let message = if opencode_i18n::locale().id() == "ru" {
+            "Прошлый сеанс терминала завершён. Команды не запускались повторно."
+        } else { "The previous terminal session ended. Its commands were not run again." };
+        host.toast_say(opencode_i18n::t!("plugin.terminal.tab.title").to_owned(), message.to_owned());
+    }
+$&`,
+    ],
+    [
+      "let result = srv.terminal_create(session, &create).await.map_err(|e| e.to_string())",
+      `let timeout = srv.android_startup_timeout(std::time::Duration::from_secs(15));
+    let result = srv.terminal_create_boxed(session, &create, timeout).await.map_err(|e| terminal_error(srv, e))`,
+    ],
+    [
+      `            host.toast_fail(opencode_i18n::t!("plugin.terminal.create.failed").to_owned(), e);`,
+      `            let inline = host.is_checked_out_server_routed()
+                && ops::active_terminal_workspace_key(host).as_deref() == Some(ws_key)
+                && host.terminal().workspaces.get(ws_key).is_some_and(|ws| ws.failure.is_some());
+            if !inline {
+                host.toast_fail(opencode_i18n::t!("plugin.terminal.create.failed").to_owned(), e);
+            }`,
+    ],
+  ])
+  // Reuse the full Desktop error pane. Its Retry action lists existing terminals
+  // before starting a shell, so a late creation reply does not cause a duplicate.
+  patch("features/terminal-surface/src/narrow.rs", [
+    ["use opencode_ui::keymap::TERMINAL_NEW;\n", ""],
+    ["        .help_keys(TERMINAL_NEW.keycaps())\n", ""],
+    [
+      "trait NarrowTerminalOps {",
+      "$&\n    fn failed_pane(&self, p: &Pal, wk: &str, size: (f32, f32)) -> El;",
+    ],
+    [
+      "impl<H: TerminalSurfaceHost + 'static> NarrowTerminalOps for H {",
+      `$&
+    fn failed_pane(&self, p: &Pal, wk: &str, size: (f32, f32)) -> El {
+        grid::render_narrow_terminal_pane(self, p, wk, None, size, opencode_ui::scroller::device_scale(), false, true)
+    }`,
+    ],
+    [
+      /\(Some\(why\), _\) => col\(\)\s*\.key\("narrow-terminal-failed"\)[^]*?\.child\(text\(why\)\.font\(UI\)\.color\(p\.muted\)\),/,
+      "(Some(_), _) => ops.failed_pane(p, &state.wk, size),",
+    ],
+  ])
+  patch("features/terminal-surface/src/grid/shell.rs", [
+    ["text(d.to_owned()).font(UI_SMALL).color(p.faint)", "$&.w_full().wrap()"],
+    ["text(why).font(UI_SMALL).color(p.text)", "$&.w_full().wrap()"],
+  ])
+  patch("apps/desktop/src/session/pages/shown.rs", [
+    [
+      "crate::status_toast::waiting(self, STILL_TRYING)",
+      `crate::status_toast::waiting(self, if opencode_i18n::locale().id() == "ru" {
+                    "OpenCode пока не отвечает. Повторяем подключение…"
+                } else { STILL_TRYING })`,
+    ],
+  ])
   // Desktop defers menu-only plugins until More opens and later puts them to sleep. Declare
   // the three tools as visible tabs so their real localized buttons survive both transitions.
   for (const plugin of ["file", "terminal", "context"]) {
@@ -189,6 +387,29 @@ export function phoneLayout(adapt: Adapt) {
     ],
     [`.key("directory-picker-header").w_full()`, `$&${listFocus}`],
     [
+      "if !o.recent.is_empty() {",
+      `if let Some(error) = o.zip_error() {
+        body = body.child(text(error).key("directory-picker-zip-error").font(UI).color(p.text).wrap());
+    }
+    $&`,
+    ],
+    [
+      '.key("directory-picker-recent-list").w_full().gap(8.0).wrap()',
+      '.key("directory-picker-recent-list").w_full().min_w(0.0).gap(6.0)',
+    ],
+    [".center_y().max_w(214.0).child(avatar)", ".center_y().max_w(214.0).shrink().min_w(0.0).child(avatar)"],
+    [
+      "let chip = ops.wire_nav_btn(chip, to).build(k);",
+      "let chip = ops.wire_nav_btn(chip, to).build(k).shrink().min_w(0.0);",
+    ],
+    [
+      "let crumbs = breadcrumbs(&b.root, &o.home);",
+      `let mut crumbs = breadcrumbs(&b.root, &o.home);
+        if o.local_zip() && crumbs.get(1).is_some_and(|(label, _)| label == "~") {
+            crumbs.remove(0);
+        }`,
+    ],
+    [
       'let path = row().key("directory-picker-path").w_full().gap(8.0).center_y().child(input);',
       `$&
     let path = if o.local_zip() {
@@ -200,8 +421,57 @@ export function phoneLayout(adapt: Adapt) {
     ],
   ])
   patch("plugins/review/init.js", [[`order: 10, kind: "tab"`, `$&, icon: "review"`]])
+  // A new Git folder has no file rows until the wide sidebar expands it. Mobile's flat list has
+  // no sidebar. Request the files for an opened local diff only; keep background summaries cheap.
+  patch("crates/opencode-code-view/src/data/review.rs", [
+    [
+      "let url = match spec.mode {",
+      `let untracked = if scope == ReviewFetchScope::Full && server.android_embedded() {
+        "files"
+    } else { "folders" };
+    $&`,
+    ],
+    [/&untracked=folders&context=\{ctx\}/g, "&untracked={untracked}&context={ctx}"],
+  ])
+  // The plugin can call Focus before opening the panel. Use the engine's existing deferred
+  // focus so the requested file doesn't get replaced by the first row on a full diff fetch.
+  patch("apps/desktop/src/plugin_host/native/diff.rs", [
+    [
+      `with_review_mut(s, id, |sr| {
+        sr.show(path);
+        if sr.tree.reveal(path, tx) { sr.bump_tree_rev(); }
+    });
+    crate::review::request_missing_file_texts(s, id);`,
+      `let rev = s.kernel.slots.get(&crate::review::REVIEW).revision;
+    let mut ready = false;
+    with_review_mut(s, id, |sr| { ready = !sr.defer_focus(path, None, Some(rev)); });
+    if ready { crate::review::focus_change(s, id, path, None, tx); }`,
+    ],
+  ])
+  patch("apps/desktop/src/surfaces/review/mod.rs", [
+    ["impl ReviewHost for App {", "$&\n    fn narrow_review(&self) -> bool { self.narrow() }"],
+  ])
+  patch("features/review/src/focus.rs", [
+    [
+      "let Some(sr) = host.review_mut().sessions.get_mut(sid) else { return false };",
+      `let narrow = host.narrow_review();
+        let wrap = host.wrap_lines();
+        let expand = host.review().expand_mode;
+        $&`,
+    ],
+    [
+      "sr.show(path);",
+      `$&
+        if narrow && !sr.narrow.is_open(path) {
+            sr.narrow.toggle(&sr.diffs, path, expand);
+            sr.narrow.set_wrap(wrap);
+            sr.stamp += 1;
+        }`,
+    ],
+  ])
   // Keep Desktop's source picker, diff renderer, asynchronous Review jobs and translations.
   patch("features/review/src/lib.rs", [
+    ["pub trait ReviewHost: opencode_kernel::AppEnv {", "$&\n    fn narrow_review(&self) -> bool;"],
     ["pub mod mobile;", `$&\npub mod android_git {\n${view("git")}\n}`],
     ["pub struct ReviewPane {", "$&\n    pub git_init: android_git::State,"],
     ["sessions: HashMap::new(), empty_diffs:", "git_init: android_git::State::Ready, $&"],

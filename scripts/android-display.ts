@@ -7,6 +7,13 @@ import { sha, work } from "./tools"
 
 const { shell, capture, verifyInstalled, digest, serial, api } = await emulator("app")
 verifyInstalled()
+const checkIME = Bun.argv.includes("--hidden-ime")
+const visible: string[] = []
+function keyboardShown() {
+  const state = shell("dumpsys", "input_method").match(/\bmInputShown=(true|false)\b/)?.[1]
+  assert.ok(state, "Android did not report the keyboard state")
+  return state === "true"
+}
 const wm = (...args: string[]) => shell("wm", ...args)
 const pid = () => shell("pidof", "dev.ocmobile.app.preview")
 const desktop = pid()
@@ -19,6 +26,7 @@ function foreground() {
   )
 }
 foreground()
+if (checkIME) assert.ok(!keyboardShown(), "Dismiss the keyboard before testing rotation")
 // Never replace a custom size, density or rotation chosen by the user.
 const size = wm("size").match(/^Physical size: (\d+)x(\d+)$/)
 const density = wm("density").match(/^Physical density: (\d+)$/)
@@ -45,6 +53,7 @@ async function record(label: string, w: number, h: number, dpi: number) {
     previous = sha256
   }
   foreground()
+  if (checkIME && keyboardShown()) visible.push(label)
 }
 
 try {
@@ -83,3 +92,7 @@ await Bun.write(
   JSON.stringify({ serial, api, apk: digest, frames }, null, 2) + "\n",
 )
 console.log(`Same Desktop process throughout; inspect the six screenshots in ${dir}`)
+if (checkIME) {
+  assert.deepEqual(visible, [], "The dismissed keyboard reopened during display changes")
+  console.log("Keyboard stayed hidden in all six display configurations")
+}

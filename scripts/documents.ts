@@ -26,17 +26,26 @@ export function documents(adapt: Adapt) {
       .replace("input.focused = true;", 'input.focused = !cfg!(target_os = "android");')
       .replace("self.input.focused = true;", 'self.input.focused = !cfg!(target_os = "android");')
       .replace(
+        "fn sync_input(&mut self, dir: &str) {",
+        `$&
+        #[cfg(target_os = "android")]
+        if matches!(self.zip, Archive::Failed(_)) { self.zip = Archive::Ready; }`,
+      )
+      .replace(
         "if start.is_empty() {",
         `#[cfg(target_os = "android")]
         let start = if o.local_zip() {
-            std::env::var("HOME").map(|home| format!("{home}/projects")).unwrap_or(start)
+            std::env::var("HOME").map(|home| {
+                o.home = home.clone();
+                format!("{home}/projects")
+            }).unwrap_or(start)
         } else { start };
         $&`,
       )
       .replace(
         "impl Open {",
         `#[cfg(target_os = "android")]
-enum Archive { Ready, Importing(std::sync::Arc<()>) }
+enum Archive { Ready, Importing(std::sync::Arc<()>), Failed(&'static str) }
 
 #[cfg(target_os = "android")]
 impl Open {
@@ -47,6 +56,10 @@ impl Open {
 
     pub fn importing_zip(&self) -> bool { matches!(self.zip, Archive::Importing(_)) }
 
+    pub fn zip_error(&self) -> Option<&'static str> {
+        match &self.zip { Archive::Failed(msg) => Some(*msg), _ => None }
+    }
+
     pub fn begin_zip(&mut self) -> Option<std::sync::Arc<()>> {
         if !self.local_zip() || self.importing_zip() { return None; }
         let token = std::sync::Arc::new(());
@@ -56,9 +69,9 @@ impl Open {
         Some(token)
     }
 
-    pub fn end_zip(&mut self, token: &std::sync::Arc<()>) -> bool {
+    pub fn end_zip(&mut self, token: &std::sync::Arc<()>, error: Option<&'static str>) -> bool {
         if !matches!(&self.zip, Archive::Importing(t) if std::sync::Arc::ptr_eq(t, token)) { return false; }
-        self.zip = Archive::Ready;
+        self.zip = error.map_or(Archive::Ready, Archive::Failed);
         self.local_zip()
     }
 }

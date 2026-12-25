@@ -19,9 +19,13 @@ import java.nio.file.Files
 import java.nio.file.Paths
 
 // Android's Files app can copy projects in and out even when the Desktop service is stopped.
-// Only files/projects belongs to this provider. Android grants access to user-selected URIs.
+// Keep projects/... URIs stable. Older Desktop versions created a separate Documents folder.
+// Only that child of desktop is exposed, never the Desktop profile itself.
 class ProjectDocuments : DocumentsProvider() {
     private val root = "projects"
+    private val legacy = "legacy"
+    private val legacyNames = listOf("desktop", "Documents")
+    private val legacyTitle = "OpenCode · Documents"
     private val authority get() = requireContext().packageName + ".projects"
     private val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
         Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED)
@@ -38,13 +42,18 @@ class ProjectDocuments : DocumentsProvider() {
     private fun valid(name: String) = name.isNotEmpty() && name != "." && name != ".." &&
         '/' !in name && '\u0000' !in name && name.toByteArray().let { it.size <= 255 && it.decodeToString() == name }
 
-    private fun protectedFolder(id: String) = id == root || id == "$root/Workspace"
+    private fun isRoot(id: String) = id == root || id == legacy
+    private fun protectedFolder(id: String) = isRoot(id) || id == "$root/Workspace"
 
     private fun parts(id: String): List<String> {
         if (id.length > 4096) missing()
         val parts = id.split('/')
-        if (parts.first() != root || !parts.all(::valid)) missing()
-        return parts
+        if (!parts.all(::valid)) missing()
+        return when (parts.first()) {
+            root -> parts
+            legacy -> legacyNames + parts.drop(1)
+            else -> missing()
+        }
     }
 
     private fun regular(stat: StructStat) = S_ISREG(stat.st_mode) && stat.st_nlink == 1L
@@ -87,14 +96,20 @@ class ProjectDocuments : DocumentsProvider() {
     override fun queryRoots(projection: Array<out String>?): Cursor {
         val cursor = MatrixCursor(projection ?: arrayOf(Root.COLUMN_ROOT_ID, Root.COLUMN_DOCUMENT_ID,
             Root.COLUMN_TITLE, Root.COLUMN_ICON, Root.COLUMN_FLAGS, Root.COLUMN_MIME_TYPES, Root.COLUMN_AVAILABLE_BYTES))
-        cursor.newRow().apply {
-            add(Root.COLUMN_ROOT_ID, root)
-            add(Root.COLUMN_DOCUMENT_ID, root)
-            add(Root.COLUMN_TITLE, "OpenCode")
+        fun addRoot(id: String, title: String) = cursor.newRow().apply {
+            add(Root.COLUMN_ROOT_ID, id)
+            add(Root.COLUMN_DOCUMENT_ID, id)
+            add(Root.COLUMN_TITLE, title)
             add(Root.COLUMN_ICON, requireContext().applicationInfo.icon)
             add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY or Root.FLAG_SUPPORTS_CREATE or Root.FLAG_SUPPORTS_IS_CHILD)
             add(Root.COLUMN_MIME_TYPES, "*/*")
             add(Root.COLUMN_AVAILABLE_BYTES, requireContext().filesDir.usableSpace)
+        }
+        addRoot(root, "OpenCode")
+        try {
+            directory(legacyNames) { _, _ -> addRoot(legacy, legacyTitle) }
+        } catch (_: FileNotFoundException) {
+            // No old projects on a fresh installation. Don't create the old directory.
         }
         return cursor
     }
@@ -106,11 +121,11 @@ class ProjectDocuments : DocumentsProvider() {
     private fun include(cursor: MatrixCursor, id: String, file: File) {
         val stat = Os.lstat(file.path)
         val dir = S_ISDIR(stat.st_mode)
-        if (!dir && !regular(stat)) missing()
+        if (!dir && (protectedFolder(id) || !regular(stat))) missing()
         val type = if (dir) Document.MIME_TYPE_DIR else
             MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
         val flags = when {
-            id == root -> Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_DIR_BLOCKS_OPEN_DOCUMENT_TREE
+            isRoot(id) -> Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_DIR_BLOCKS_OPEN_DOCUMENT_TREE
             dir && protectedFolder(id) -> Document.FLAG_DIR_SUPPORTS_CREATE
             dir -> Document.FLAG_DIR_SUPPORTS_CREATE or Document.FLAG_SUPPORTS_RENAME or
                 (if (emptyDirectory(file)) Document.FLAG_SUPPORTS_DELETE else 0)
@@ -118,7 +133,7 @@ class ProjectDocuments : DocumentsProvider() {
         }
         cursor.newRow().apply {
             add(Document.COLUMN_DOCUMENT_ID, id)
-            add(Document.COLUMN_DISPLAY_NAME, if (id == root) "OpenCode" else file.name)
+            add(Document.COLUMN_DISPLAY_NAME, when (id) { root -> "OpenCode"; legacy -> legacyTitle; else -> file.name })
             add(Document.COLUMN_MIME_TYPE, type)
             add(Document.COLUMN_FLAGS, flags)
             add(Document.COLUMN_SIZE, if (dir) null else stat.st_size)
@@ -132,6 +147,9 @@ class ProjectDocuments : DocumentsProvider() {
     override fun queryChildDocuments(parentDocumentId: String, projection: Array<out String>?, sortOrder: String?): Cursor {
         val cursor = MatrixCursor(projection ?: columns)
         directory(parts(parentDocumentId)) { dir, _ ->
+            // The system picker can be the first client after installation, before Bun starts.
+            // Use the same pinned parent as enumeration. Never replace an existing entry.
+            if (parentDocumentId == root) File(dir, "Workspace").mkdir()
             for (file in dir.listFiles() ?: missing()) {
                 if (!valid(file.name)) continue
                 try { include(cursor, "$parentDocumentId/${file.name}", file) }
@@ -154,6 +172,7 @@ class ProjectDocuments : DocumentsProvider() {
 
     override fun openDocument(documentId: String, mode: String, signal: CancellationSignal?): ParcelFileDescriptor {
         signal?.throwIfCanceled()
+        if (protectedFolder(documentId)) missing()
         val flags = when (mode) {
             "r" -> O_RDONLY
             "w", "wt" -> O_WRONLY
@@ -186,6 +205,7 @@ class ProjectDocuments : DocumentsProvider() {
                 val name = if (i == 0) displayName else displayName.substring(0, split) + " ($i)" + displayName.substring(split)
                 val id = "$parentDocumentId/$name"
                 if (id.length > 4096) missing()
+                if (!dir && protectedFolder(id)) continue
                 val path = File(parent, name).path
                 try {
                     if (dir) Os.mkdir(path, S_IRUSR or S_IWUSR or S_IXUSR)

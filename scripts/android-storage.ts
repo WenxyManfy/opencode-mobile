@@ -94,6 +94,11 @@ try {
     const report = shell("am", "instrument", "-w", `${testPackage}/.StorageTest`)
     console.log(report)
     for (const name of ["documents", "keystore", "git"]) assert.ok(report.includes(`${name}=verified`), name)
+    const manifest = await Bun.file(join(root, "android/AndroidManifest.xml")).text()
+    if (Number(manifest.match(/android:versionCode="(\d+)"/)?.[1]) >= 11) {
+      assert.ok(report.includes("legacy=verified"))
+      assert.ok(report.includes("copy=verified"))
+    }
     assert.match(report, /INSTRUMENTATION_CODE: -1$/)
   } finally {
     assert.match(adb("uninstall", testPackage), /Success/)

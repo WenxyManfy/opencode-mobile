@@ -34,6 +34,49 @@ export function wordmark() {
   return `package dev.ocmobile.app.preview\nimport android.graphics.Path\ninternal fun wordmarkPaths() = arrayOf(\n${letters.join(",\n")}\n)\n`
 }
 
+// Rebuilding Desktop's narrow/wide composer on rotation sends setImeState even when the
+// user dismissed the keyboard. Keep the input connection, but defer showSoftInput until
+// the next user action. A keyboard already visible during rotation stays under Rune's control.
+export function preserveHiddenKeyboard(source: string) {
+  const changes = [
+    [
+      "private var imeEnabled = false",
+      `private enum class KeyboardDisplay { FollowFocus, KeepHidden }
+    private var keyboardDisplay = KeyboardDisplay.FollowFocus
+    private var screenOrientation = resources.configuration.orientation
+    private var imeEnabled = false`,
+    ],
+    [
+      "super.onConfigurationChanged(newConfig)",
+      `if (newConfig.orientation != screenOrientation) {
+            screenOrientation = newConfig.orientation
+            keyboardDisplay = if (rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false &&
+                accessibilityManager?.isTouchExplorationEnabled != true) KeyboardDisplay.KeepHidden
+                else KeyboardDisplay.FollowFocus
+            if (keyboardDisplay == KeyboardDisplay.KeepHidden) removeCallbacks(showSoftInputRunnable)
+        }
+        super.onConfigurationChanged(newConfig)`,
+    ],
+    [
+      "override fun onTouchEvent(event: MotionEvent): Boolean {",
+      "$&\n        if (event.actionMasked == MotionEvent.ACTION_DOWN) keyboardDisplay = KeyboardDisplay.FollowFocus",
+    ],
+    [
+      "override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {",
+      "$&\n        keyboardDisplay = KeyboardDisplay.FollowFocus",
+    ],
+    [
+      "if (!imm.showSoftInput(this, 0)) {",
+      "if (keyboardDisplay == KeyboardDisplay.FollowFocus && !imm.showSoftInput(this, 0)) {",
+    ],
+  ]
+  for (const [before, after] of changes) {
+    if (source.split(before).length !== 2) throw Error(`Review RuneView keyboard behavior: ${before}`)
+    source = source.replace(before, after)
+  }
+  return source
+}
+
 function androidSources() {
   const sources = join(work, "rune-android")
   rmSync(sources, { recursive: true, force: true })
@@ -45,7 +88,7 @@ function androidSources() {
   // so a provider restart after a save won't take down Desktop. Rust still owns the raw fd.
   const detach = "return pfd.detachFd()"
   if (original.split(detach).length !== 2) throw Error("Review RuneView.openDocumentFd for this Rune version")
-  writeFileSync(view, original.replace(detach, "return pfd.use { it.detachFd() }"))
+  writeFileSync(view, preserveHiddenKeyboard(original.replace(detach, "return pfd.use { it.detachFd() }")))
   writeFileSync(join(sources, "WordmarkPaths.kt"), wordmark())
   const digest = new Bun.CryptoHasher("sha256").update(readFileSync(service)).digest("hex")
   writeFileSync(
