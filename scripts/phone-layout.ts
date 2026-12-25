@@ -214,18 +214,56 @@ export function phoneLayout(adapt: Adapt) {
       /    fn picker_open_unpaid\(&mut self, tx: &mut Tx\) -> bool \{\s*crate::connect::open_unpaid\(self, tx\);\s*true\s*}\n/,
       "",
     ],
-    // Keep the old free-model dialog's directory-scoped catalog sync when a cold
-    // server has returned its first (empty) list. The popover stays open as it fills.
+    // Recent picks can seed one row before the first live /api/model reply. A
+    // restored row alone doesn't mean the server's catalogue has loaded.
     [
       "crate::plugin_host::notify_picker_opening(self, Kind::Model, tx);",
       `$&
-        if self.composer_ext.pickers.catalog.models.is_empty() {
+        if !self.composer_ext.pickers.models_loaded() || self.composer_ext.pickers.catalog.models.is_empty() {
             self.sync_catalogs(dir);
             return;
         }`,
     ],
     ["if self.composer_ext.pickers.catalog.models.is_empty() || missing_selected {", "if missing_selected {"],
     ["crate::tab_hints::picker_numbers(self)", "false"],
+  ])
+  // A local server can answer the very first GET before its provider plugins
+  // register, including on the default directory, which upstream's Initial
+  // confirmation skips. Keep that snapshot provisional. The picker state
+  // machine owns the delays, per-directory attempts and SSE invalidations.
+  patch("features/connect/src/picker_reads.rs", [
+    [
+      "fn step_catalog(state: &mut LocationCatalog, event: CatalogEvent<'_>) -> Effects<CatalogEffect> {",
+      `fn cold_models(state: &LocationCatalog, list: &StoredList) -> bool {
+    state.kind == PickerList::Models && state.projected_cid == 0 && list.is_empty()
+}
+
+$&`,
+    ],
+    [
+      "if let Some((stored, canon)) = reply {",
+      "if let Some((stored, canon)) = reply && !cold_models(state, &stored) {",
+    ],
+    [
+      "if let Some((stored, canon)) = payload {",
+      `$&
+                // Confirm at most five times (0.5, 1, 2, 4, 5 s). Honor a genuinely empty
+                // catalogue after that, and apply later removals immediately.
+                if connected && cold_models(state, &stored) && !matches!(read, PickerRead::Retry(4..)) {
+                    effects.push(state.start_fetch(dir, read.failed()));
+                    return effects;
+                }`,
+    ],
+    [
+      "CatalogEvent::Seed { dir, stored, canon, now } => {",
+      `$&
+            if cold_models(state, &stored) {
+                if !state.is_in_flight(dir) {
+                    effects.push(state.start_fetch(dir, PickerRead::Retry(0)));
+                }
+                return effects;
+            }`,
+    ],
   ])
   patch("crates/opencode-pickers/src/presets/view.rs", [
     [/pub\(super\) fn alt_label\(\)[^]*?\n}\n/, ""],

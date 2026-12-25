@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import { launch } from "./service"
 import { scratch } from "./tools"
 import versions from "../versions.json"
-import { terminal } from "../tests/chat-client"
+import { checkCatalog, events, terminal } from "../tests/chat-client"
 
 const home = mkdtempSync(join(scratch, "ocm-desktop-"))
 const directory = join(home, "projects", "Workspace")
@@ -33,6 +33,12 @@ try {
     }
     const info = await request("info")
     assert.equal(info.version ?? info.data?.version, versions.opencode)
+    const stream = await events(api)
+    try {
+      await checkCatalog(api, stream)
+    } finally {
+      stream.close()
+    }
     for (const path of ["project", "session", "session/active", "provider", "config", "model", "agent"])
       await request(path)
     const created = await request("session", { location: { directory }, title: "Проверка Desktop" })

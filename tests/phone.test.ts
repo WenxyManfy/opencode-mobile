@@ -37,6 +37,11 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   expect(picker).toContain("fn picker_model_presets(&self) -> bool { true }")
   expect(picker).not.toContain("open_unpaid(")
   expect(picker).toContain("self.sync_catalogs(dir);")
+  expect(picker).toContain("!self.composer_ext.pickers.models_loaded()")
+  const reads = files.get("features/connect/src/picker_reads.rs")!
+  expect(reads.match(/cold_models\(state, &stored\)/g)).toHaveLength(3)
+  expect(reads).toContain("state.kind == PickerList::Models && state.projected_cid == 0 && list.is_empty()")
+  expect(reads).toContain("!matches!(read, PickerRead::Retry(4..))")
   expect(files.get("crates/opencode-pickers/src/host.rs")).not.toContain(
     "s.pickers_mut().search.focused = true;",
   )

@@ -98,6 +98,23 @@ export async function permissionChecks(
   }
 }
 
+// A fresh location may answer before any provider has registered. Subscribe before
+// the first read, then use only model events. Never add an account or send a prompt.
+export async function checkCatalog(api: Endpoint, stream: Awaited<ReturnType<typeof events>>) {
+  for (let i = 0; i < 12; i++) {
+    if (i > 0) await stream.next("model.updated")
+    const { data } = (await (await request(api, "model")).json()) as {
+      data: { id: string; providerID: string; name: string; variants?: unknown[] }[]
+    }
+    const available = data.filter((m) => m.id && m.name && m.providerID === "opencode")
+    if (available.length && available.some((m) => m.variants?.length)) {
+      console.log(`Catalog: ${available.length} OpenCode chat models including effort variants`)
+      return
+    }
+  }
+  throw Error("The built-in model catalog did not load")
+}
+
 // Exercise the same connect/key route as Desktop. Plugins populate the catalogue asynchronously.
 export async function connectProvider(api: Endpoint, stream: Awaited<ReturnType<typeof events>>) {
   const integrations = async () => {

@@ -8,6 +8,7 @@ import { sha, work } from "./tools"
 import { emulator } from "./emulator"
 import { readEndpoint } from "./service"
 import {
+  checkCatalog,
   config,
   connectProvider,
   contextChecks,
@@ -35,6 +36,7 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
   let id: string
   try {
     console.log("SSE connected")
+    await checkCatalog(api, stream)
     await connectProvider(api, stream)
     console.log("Connected the local fixture through Desktop's provider API")
     const session = (await (
