@@ -61,7 +61,10 @@ for (const scene of scenes) {
   assert.deepEqual([before.width, before.height], [after.width, after.height], title)
   screens.push({ title, description, id, before, after })
 }
-const path = join(root, "android-compare.html")
+const path = join(
+  root,
+  Bun.argv.includes("--versioned") ? `android-${previous}-to-${current}.html` : "android-compare.html",
+)
 const page = `<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
