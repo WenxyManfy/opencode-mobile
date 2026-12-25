@@ -4,6 +4,7 @@ import { join } from "node:path"
 import versions from "../versions.json"
 import git from "../android/git.json"
 import binaries from "../android/git-binaries.json"
+import { verifyGitSources } from "./git-sources"
 import { android, llvm } from "./native"
 import { apk, dirs, run, sha, signer, staging, tools, work } from "./tools"
 import { service } from "./bundle"
@@ -267,4 +268,6 @@ if (import.meta.main) {
   checkSources()
   await verify(apk)
   assert.equal(await sha(apk), readFileSync(`${apk}.sha256`, "utf8").split(" ")[0])
+  const sources = await verifyGitSources(apk)
+  console.log(`Verified ${sources.name} against the signed APK: ${sources.digest}`)
 }
