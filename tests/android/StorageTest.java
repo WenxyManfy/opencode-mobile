@@ -85,6 +85,9 @@ public final class StorageTest extends Instrumentation {
         try {
             stage = "project folder actions";
             checkActions(resolver, root, false, false);
+            if (Files.isDirectory(app.getFilesDir().toPath().resolve("projects/Workspace"))) {
+                checkActions(resolver, DocumentsContract.buildDocumentUri(authority, "projects/Workspace"), false, false);
+            }
             checkActions(resolver, dir, true, true);
             stage = "document write and append";
             Uri file = DocumentsContract.createDocument(resolver, dir, "text/plain", "Пример.txt");
@@ -135,6 +138,10 @@ public final class StorageTest extends Instrumentation {
             sub = DocumentsContract.renameDocument(resolver, sub, "Глава 1");
             require(DocumentsContract.getDocumentId(sub).equals(id + "/Глава 1"));
             page = DocumentsContract.buildDocumentUri(authority, id + "/Глава 1/page.txt");
+            checkActions(resolver, sub, true, false);
+            require(DocumentsContract.isChildDocument(resolver, sub, page));
+            verify(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getDocumentId(page)), text);
+            stage = "reject nonempty folder deletion";
             try {
                 require(!DocumentsContract.deleteDocument(resolver, sub));
             } catch (FileNotFoundException expected) {}
