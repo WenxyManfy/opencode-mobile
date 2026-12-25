@@ -76,6 +76,21 @@ export function signingCertificate(path: string) {
   return certificate
 }
 
+// The emulator copy for client plugin tests adds its own instrumentation, DEX and model.
+// Reject each part independently, even if an APK still has the normal application ID.
+export function checkReleaseContents(xml: string, entries: string[]) {
+  assert.doesNotMatch(xml, /\bE: instrumentation\b/, "Instrumentation in preview manifest")
+  assert.doesNotMatch(xml, /android:(testOnly|debuggable)\([^)]+\)=\(type 0x12\)0xffffffff/)
+  assert.deepEqual(
+    entries.filter((file) => file.endsWith(".dex")),
+    ["classes.dex"],
+  )
+  for (const file of entries) {
+    assert.doesNotMatch(file, /\.(jks|keystore|env|pem)$/i)
+    assert.doesNotMatch(file, /(?:^|\/)(?:model|opencode)\.jsonc?$/i, "Provider config found in preview")
+  }
+}
+
 export async function verify(path: string, compareBundle = false, folder = "verify") {
   const certificate = signingCertificate(path)
   run([join(tools, "zipalign"), "-c", "-P", "16", "4", path])
@@ -105,7 +120,8 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   assert.ok(provider.includes('="android.content.action.DOCUMENTS_PROVIDER"'))
   assert.ok(!xml.includes("android.permission.MANAGE_EXTERNAL_STORAGE"))
   const entries = run(["jar", "tf", path]).split(/\r?\n/)
-  assert.ok(entries.includes("classes.dex") && entries.includes("assets/licenses/Bun.md"))
+  checkReleaseContents(xml, entries)
+  assert.ok(entries.includes("assets/licenses/Bun.md"))
   for (const name of [
     "OpenCode.txt",
     "Desktop.txt",
@@ -120,7 +136,6 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     "Effect.txt",
   ])
     assert.ok(entries.includes(`assets/licenses/${name}`), `Missing license: ${name}`)
-  assert.ok(!entries.some((x) => /\.(jks|keystore|env|pem)$/i.test(x)))
   assert.match(folder, /^verify(?:(?:-app)?-emulator-\d+)?$/)
   const dir = join(work, folder)
   rmSync(dir, { recursive: true, force: true })
