@@ -129,6 +129,30 @@ export function phoneLayout(adapt: Adapt) {
   for (const plugin of ["file", "terminal", "context"]) {
     patch(`plugins/${plugin}/init.js`, [[/(mobile: \{ title: [^\n]*?, kind: )"menu"/, '$1"tab"']])
   }
+  // The embedded server and client ship together. A slow first context read is not
+  // evidence of an outdated server. Retry a failed transport once, within the same
+  // in-flight job, and use the plugin's translated error on failure.
+  patch("plugins/context/analyze.js", [
+    ["new Set([UPGRADE_SERVER_ERR,", 'new Set(["rawModal.error.requestFailed", UPGRADE_SERVER_ERR,'],
+    [
+      "async function tryServerGet(env, path, timeout) {",
+      `async function tryServerGet(env, path, timeout, retry = false) {`,
+    ],
+    [
+      "if (res && res.ok && res.json) return res.json.data || res.json;\n    } catch (_e) {}",
+      `if (res && res.ok && res.json) return res.json.data || res.json;
+        if (res && res.status > 0 && res.status < 500) return null;
+    } catch (_e) {}
+    if (retry) return tryServerGet(env, path, timeout);`,
+    ],
+    ["/context/usage`, 8);", "/context/usage`, 20, true);"],
+    ["/context/raw?includePrompt=true`, 8);", "/context/raw?includePrompt=true`, 20);"],
+    ["reason: UPGRADE_SERVER_ERR, prev", 'reason: "rawModal.error.requestFailed", prev'],
+    [
+      "return { ok: false, error: UPGRADE_SERVER_ERR };",
+      'return { ok: false, error: "rawModal.error.requestFailed" };',
+    ],
+  ])
   patch("plugins/review/init.js", [[`order: 10, kind: "tab"`, `$&, icon: "review"`]])
   patch("features/plugin-boot/src/later.rs", [
     [
@@ -190,6 +214,17 @@ export function phoneLayout(adapt: Adapt) {
       /    fn picker_open_unpaid\(&mut self, tx: &mut Tx\) -> bool \{\s*crate::connect::open_unpaid\(self, tx\);\s*true\s*}\n/,
       "",
     ],
+    // Keep the old free-model dialog's directory-scoped catalog sync when a cold
+    // server has returned its first (empty) list. The popover stays open as it fills.
+    [
+      "crate::plugin_host::notify_picker_opening(self, Kind::Model, tx);",
+      `$&
+        if self.composer_ext.pickers.catalog.models.is_empty() {
+            self.sync_catalogs(dir);
+            return;
+        }`,
+    ],
+    ["if self.composer_ext.pickers.catalog.models.is_empty() || missing_selected {", "if missing_selected {"],
     ["crate::tab_hints::picker_numbers(self)", "false"],
   ])
   patch("crates/opencode-pickers/src/presets/view.rs", [
@@ -214,12 +249,62 @@ export function phoneLayout(adapt: Adapt) {
   patch("crates/opencode-pickers/src/dialog.rs", [
     ["fn model_action<S: PickerHost>", "pub(crate) fn model_action<S: PickerHost>"],
   ])
+  // Leave room for model names. OpenCode's free section already labels both the
+  // provider and the price. Preserve offers in Favorites, Recent and search results.
+  patch("crates/opencode-pickers/src/presets/view/sections.rs", [
+    [
+      'text(opencode_i18n::t!("dialog.model.empty"))',
+      `text(if pk.models_loaded() { opencode_i18n::t!("dialog.model.empty") } else { opencode_i18n::t!("common.loading") })`,
+    ],
+    ["(!heading.names_provider())", "(!heading.names_provider() && !r.model.free())"],
+  ])
+  patch("crates/opencode-pickers/src/presets/reorder.rs", [
+    ["const ROW_H: f32 = 31.0;", "const ROW_H: f32 = 36.0;"],
+  ])
+  patch("crates/opencode-pickers/src/presets/view/rows.rs", [
+    [
+      "if let Some(offer) = d.offer {\n        let mut tag",
+      "if let Some(offer) = d.offer.filter(|o| !(o.free && d.r.is_catalog_row() && d.r.model.free())) {\n        let mut tag",
+    ],
+    [".size(22.0, 22.0)", ".size(32.0, ROW_H)"],
+    [".size(44.0, ROW_H)", ".size(if d.drag.is_some() { 54.0 } else { 32.0 }, ROW_H)"],
+    ["Some(27.0), None)", "Some(37.0), None)"],
+  ])
+  // Don't raise the IME until the user taps a search field. With an IME visible
+  // keep the scrollable list and its search field inside the unobstructed area.
+  patch("crates/opencode-pickers/src/manage.rs", [
+    [
+      'let mut search = TextEdit::new("");\n        search.focused = true;',
+      'let search = TextEdit::new("");',
+    ],
+  ])
+  patch("crates/opencode-pickers/src/manage_ui.rs", [
+    [
+      'row()\n                        .key("manage-models-header")',
+      `if rune::memo::layout_size("zoom").is_some_and(|[w, _]| w < 540.0) {
+                        col().items_start().gap(8.0)
+                    } else { row() }
+                        .key("manage-models-header")`,
+    ],
+    [
+      /col\(\)\s*\.grow\(1\.0\)\s*\.shrink\(\)\s*\.gap\(2\.0\)/,
+      "col().w_full().min_w(0.0).shrink().gap(2.0)",
+    ],
+    [".font(TITLE)", "$&.w_full().wrap()"],
+    [".font(DESCRIPTION)", "$&.w_full().wrap()"],
+    [
+      ".py(48.0)",
+      `.pt(12.0 + opencode_ui::style::safe_area()[0])
+        .pb(12.0 + opencode_ui::style::safe_area()[2].max(opencode_ui::style::keyboard_inset()))`,
+    ],
+  ])
   patch("crates/opencode-pickers/src/presets/tune.rs", [
     [/\n +\.help_keys\(vec!\[alt_label\(\).*\)/g, ""],
     ["SMALL_MED, alt_label, offer_tag", "SMALL_MED, offer_tag"],
     [".h(24.0)\n        .px(4.0)", ".h(30.0)\n        .px(3.0)"],
   ])
   patch("crates/opencode-pickers/src/host.rs", [
+    ["s.pickers_mut().search.focused = true;", "s.pickers_mut().search.focused = false;"],
     [
       "let used = keys::picker_keys(self, ev, tx);",
       "if was.is_none() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt { return false; }\n        $&",

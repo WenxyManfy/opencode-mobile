@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
+import { runInNewContext } from "node:vm"
 import { phoneLayout } from "../scripts/phone-layout"
 import { wordmark } from "../scripts/dex"
 import { root } from "../scripts/native"
@@ -35,7 +36,49 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   const picker = files.get("apps/desktop/src/session/composer/pickers/mod.rs")
   expect(picker).toContain("fn picker_model_presets(&self) -> bool { true }")
   expect(picker).not.toContain("open_unpaid(")
+  expect(picker).toContain("self.sync_catalogs(dir);")
+  expect(files.get("crates/opencode-pickers/src/host.rs")).not.toContain(
+    "s.pickers_mut().search.focused = true;",
+  )
+  expect(files.get("crates/opencode-pickers/src/manage.rs")).not.toContain("search.focused = true;")
   expect(picker).toContain("fn picker_uses_drawer(&self, _: Kind) -> bool { false }")
   expect(files.get("apps/desktop/src/shell/input/keys.rs")).not.toContain("key_sequence::window_key(")
   expect(files.get("features/settings/src/shell.rs")).not.toContain("Page::Notifications, Page::Shortcuts]")
+})
+
+test("the Android context panel retries a transient read once and keeps client errors local", async () => {
+  const path = "plugins/context/analyze.js"
+  const original = readFileSync(join(root, "upstream/opencode/packages/desktop", path), "utf8")
+  let src = ""
+  phoneLayout((file, change) => {
+    if (file === path) src = change(original)
+  })
+  for (const [statuses, expected] of [
+    [[0, 200], "ready"],
+    [[503, 503, 200], "error"],
+    [[404, 200], "error"],
+  ] as const) {
+    let reads = 0
+    const tasks: Promise<void>[] = []
+    const panel = runInNewContext(src + "\nmodule.exports", {
+      module: {},
+      task: { spawn: (work: () => Promise<void>) => tasks.push(work()) },
+    })
+    const env = {
+      Server: {
+        async RequestAsync() {
+          const status = statuses[reads++]
+          if (status === 0) throw Error("local transport unavailable")
+          return { status, ok: status === 200, json: { data: { buckets: [] } } }
+        },
+      },
+      refresh() {},
+    }
+    const db: Record<string, { kind: string; reason?: string }> = {}
+    panel.load(env, db, "fixture", null)
+    await Promise.all(tasks)
+    expect(reads).toBe(statuses[0] === 404 ? 1 : 2)
+    expect(db.fixture.kind).toBe(expected)
+    if (expected === "error") expect(db.fixture.reason).toBe("rawModal.error.requestFailed")
+  }
 })
