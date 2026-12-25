@@ -9,6 +9,7 @@ import { emulator } from "./emulator"
 import { gitHTTPS } from "./git-https"
 import pins from "../android/git.json"
 import { readEndpoint } from "./service"
+import { pauseTimer, runTimer } from "../tests/automation-client"
 import {
   checkCatalog,
   checkRestoredCompaction,
@@ -243,7 +244,10 @@ try {
   await gitHTTPS(command, home)
   const key = randomBytes(32)
   const directory = `${home}/projects/Workspace`
-  const id = await launch(home, key, (api) => exercise(api, directory))
+  const { id, timer } = await launch(home, key, async (api) => ({
+    id: await exercise(api, directory),
+    timer: await pauseTimer(api, directory),
+  }))
   await launch(home, key, async (api) => {
     const credentials = await (await request(api, "credential")).text()
     assert.ok(credentials.includes("local-test-key"))
@@ -254,6 +258,7 @@ try {
       "Проект на Android",
     )
     console.log("Restart: encrypted provider entry, SQLite chat and UTF-8 file restored")
+    await runTimer(api, timer)
   })
 } finally {
   shell("rm", "-rf", home)

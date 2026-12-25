@@ -5,6 +5,21 @@ import { join } from "node:path"
 import { launch } from "../scripts/service"
 import { scratch } from "../scripts/tools"
 import { checkRestoredCompaction, config, events, request } from "./chat-client"
+import { pauseTimer, runTimer } from "./automation-client"
+
+test("bundled service: a paused timer survives a restart and fires once when rescheduled", async () => {
+  const home = mkdtempSync(join(scratch, "ocm-timer-"))
+  const key = randomBytes(32)
+  try {
+    await Bun.write(join(home, "config/opencode.json"), config)
+    const api = await launch(home, 0, true, key)
+    const timer = await pauseTimer(api, join(home, "projects/Workspace")).finally(() => api.close())
+    const next = await launch(home, 0, true, key)
+    await runTimer(next, timer).finally(() => next.close())
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+}, 90000)
 
 test("bundled service: a restored session compacts before step 100", async () => {
   const home = mkdtempSync(join(scratch, "ocm-boundary-"))
