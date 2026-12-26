@@ -30,6 +30,12 @@ try {
   }
   // Only the download links leave the extracted directory. Preview pages and PNGs stay local.
   let html = await Bun.file(join(dir, "index.html")).text()
+  // GitHub releases start at build 10. Earlier galleries are local-only and
+  // the standalone ZIP doesn't include their APK or its checksum.
+  if (data.versionCode < 10) {
+    html = html.replace(/<a href="OpenCode-arm64-v8a-preview\.apk(?:\.sha256)?">[^<]*<\/a>/g, "")
+    assert.ok(!html.includes(`href="${data.apk}`))
+  }
   for (const file of [data.apk, data.sources].filter(Boolean)) {
     assert.match(file, /^[a-zA-Z0-9.-]+$/)
     for (const suffix of ["", ".sha256"]) {
