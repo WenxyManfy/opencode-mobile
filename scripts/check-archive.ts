@@ -34,6 +34,12 @@ const screenshots: string[] = []
 const references = new Set<string>()
 const { current, instrumented } = captureSources(report.sha256, report.captures, report.testApkSha256)
 assert.equal(gallery.match(/ · Тестовая копия · /g)?.length ?? 0, instrumented)
+if (instrumented) {
+  assert.ok(gallery.includes(`Всего снимков: ${report.captures.length}.`))
+  assert.ok(gallery.includes(`Снимков из сборки ${report.versionCode}: ${current}.`))
+  assert.ok(gallery.includes(`Из тестовой копии: ${instrumented}.`))
+  assert.ok(gallery.includes(`Только сборка ${report.versionCode} (${current} из ${report.captures.length})`))
+}
 let pairs = 0
 let comparison = ""
 async function image(file: string, digest: string, width: number, height: number) {
