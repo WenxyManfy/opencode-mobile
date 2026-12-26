@@ -1,6 +1,12 @@
 // The instrumented copy can exercise a local model, but its APK is never distributed.
 // Record its digest separately so its screenshots cannot be mistaken for the download.
 import assert from "node:assert/strict"
+import { run } from "./tools"
+
+export function checkScreenshots(files: string[]) {
+  assert.ok(files.length, "Missing Android screenshots")
+  run(["java", "-Xmx256m", "-Djava.awt.headless=true", "scripts/CheckScreenshots.java", ...files])
+}
 
 type Frame = { apk: string; reference?: unknown }
 

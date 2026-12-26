@@ -7,6 +7,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { crc32, deflateSync, inflateSync } from "node:zlib"
 import { make } from "../runtime/image"
+import { checkScreenshots } from "../scripts/capture-source"
 import { launch } from "../scripts/service"
 import { scratch } from "../scripts/tools"
 import { checkCatalog, config, events, request } from "./chat-client"
@@ -40,6 +41,7 @@ function chunk(type: string, bytes = Buffer.alloc(0)) {
   const payload = Buffer.concat([Buffer.from(type), bytes])
   return Buffer.concat([word(bytes.length), payload, word(crc32(payload))])
 }
+
 function png(kind: "static" | "animated" | "icon" = "static") {
   const animated = kind === "animated"
   const [width, height] = kind === "icon" ? [256, 192] : [20, 10]
@@ -345,3 +347,34 @@ for (const mode of ["default", "custom", "disabled"] as const) {
     }
   }, 60000)
 }
+
+test("release screenshots reject the emulator keyboard but allow light backgrounds", async () => {
+  const dir = mkdtempSync(join(scratch, "gallery-"))
+  try {
+    // Generate only the two background colors, with and without the button spacing.
+    const image = (step: number) => {
+      const width = 160
+      const rows = Array.from({ length: 480 }, (_, y) => {
+        const dy = 479 - y
+        const button = dy < step * 3 && dy % step >= 9 && dy % step < step - 9
+        const color = button ? "d6d7d7ff" : "d9dadcff"
+        return Buffer.concat([Buffer.of(0), Buffer.alloc(width * 4, Buffer.from(color, "hex"))])
+      })
+      return Buffer.concat([
+        Buffer.from("89504e470d0a1a0a", "hex"),
+        chunk("IHDR", Buffer.concat([word(width), word(rows.length), Buffer.of(8, 6, 0, 0, 0)])),
+        chunk("IDAT", deflateSync(Buffer.concat(rows))),
+        chunk("IEND"),
+      ])
+    }
+    const path = join(dir, "panel.png")
+    await Bun.write(path, image(0))
+    checkScreenshots([path, ...["chat", "git-diff", "terminal"].map((s) => `docs/screenshots/${s}.png`)])
+    for (const step of [102, 136]) {
+      await Bun.write(path, image(step))
+      assert.throws(() => checkScreenshots([path]), /Hide the test keyboard/)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 30_000)

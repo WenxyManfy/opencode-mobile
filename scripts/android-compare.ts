@@ -3,10 +3,12 @@
 import assert from "node:assert/strict"
 import { dirname, join } from "node:path"
 import { apk, sha } from "./tools"
+import { checkScreenshots } from "./capture-source"
 
 type Frame = { name: string; file: string; apk: string; width: number; height: number; sha256: string }
 type Scene = { before: string; after: string; title: string; description: string }
 const root = dirname(apk)
+const screenshots = new Set<string>()
 async function release(version: string) {
   assert.match(version, /^\d+\.\d+\.\d+$/)
   const dir = join(root, version)
@@ -23,6 +25,7 @@ async function release(version: string) {
     assert.match(frame.apk, /^[a-f0-9]{64}$/)
     assert.notEqual(frame.apk, data.testApkSha256, "Test APKs cannot stand in for published versions")
     const path = join(dir, frame.file)
+    screenshots.add(path)
     const bytes = await Bun.file(path).bytes()
     assert.equal(new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), frame.sha256)
     const { width, height, format } = await new Bun.Image(bytes).metadata()
@@ -62,6 +65,7 @@ for (const scene of scenes) {
   assert.deepEqual([before.width, before.height], [after.width, after.height], title)
   screens.push({ title, description, id, before, after })
 }
+checkScreenshots([...screenshots])
 const path = join(
   root,
   Bun.argv.includes("--versioned") ? `android-${previous}-to-${current}.html` : "android-compare.html",

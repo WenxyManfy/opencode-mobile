@@ -9,7 +9,7 @@ import { paired, reference } from "./paired"
 import versions from "../versions.json"
 import pkg from "../package.json"
 import { sourceKit, verifyGitSources } from "./git-sources"
-import { captureSources } from "./capture-source"
+import { captureSources, checkScreenshots } from "./capture-source"
 
 type Capture = {
   name: string
@@ -85,6 +85,7 @@ try {
       pairs.push(pair)
     } else frames.push(frame)
   }
+  checkScreenshots(frames.map((frame) => join(temp, frame.file)))
   if (pairs.length) await paired(temp, pairs, escape)
   const report = {
     version: pkg.version,

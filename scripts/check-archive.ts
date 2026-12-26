@@ -6,7 +6,7 @@ import pkg from "../package.json"
 import { signingCertificate } from "./check"
 import { verifyGitSources } from "./git-sources"
 import { apk, sha, tools, run } from "./tools"
-import { captureSources } from "./capture-source"
+import { captureSources, checkScreenshots } from "./capture-source"
 
 const version = Bun.argv[2] ?? pkg.version
 assert.match(version, /^\d+\.\d+\.\d+$/, "Expected an archived port version, e.g. 0.3.0")
@@ -30,6 +30,7 @@ if (report.versionCode >= 10) {
   assert.ok(gallery.includes(`href="${report.sources}"`))
 }
 const hashes = new Set<string>()
+const screenshots: string[] = []
 const references = new Set<string>()
 const { current, instrumented } = captureSources(report.sha256, report.captures, report.testApkSha256)
 assert.equal(gallery.match(/ · Тестовая копия · /g)?.length ?? 0, instrumented)
@@ -49,6 +50,7 @@ for (const frame of report.captures) {
   assert.ok(!hashes.has(sha256), `Repeated frame: ${file}`)
   hashes.add(sha256)
   await image(file, sha256, width, height)
+  screenshots.push(join(dir, file))
   const release = frame.apk === report.sha256
   const start = gallery.indexOf(`<figure id="${name}" class="${release ? "current" : "previous"}">`)
   assert.ok(start >= 0, name)
@@ -73,6 +75,7 @@ for (const frame of report.captures) {
   pairs++
 }
 assert.equal(hashes.size, readdirSync(join(dir, "android")).length)
+checkScreenshots(screenshots)
 if (pairs) assert.equal(references.size, readdirSync(join(dir, "reference")).length)
 console.log(
   `Verified APK ${report.versionCode}: ${current}/${hashes.size} current captures, ${instrumented} test captures, ${pairs} pairs`,
