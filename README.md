@@ -2,19 +2,30 @@
 
 **OpenCode Desktop на Android.** Откройте проект на телефоне, попросите агента изменить код, проверьте правки в Git и запустите команду в терминале. Клиент и локальная служба работают на самом устройстве, без компьютера и Termux.
 
-[**Скачать APK · 0.4.0 Preview**](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.4.0-preview/OpenCode-arm64-v8a-preview.apk) · [SHA-256](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.4.0-preview/OpenCode-arm64-v8a-preview.apk.sha256) · [Все выпуски](https://github.com/WenxyManfy/opencode-mobile/releases) · [Сборка и проверки](PORT.md)
+[**Скачать APK · 0.4.1 Preview**](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.4.1-preview/OpenCode-arm64-v8a-preview.apk) · [SHA-256](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.4.1-preview/OpenCode-arm64-v8a-preview.apk.sha256) · [Все выпуски](https://github.com/WenxyManfy/opencode-mobile/releases) · [Сборка и проверки](PORT.md)
 
 | Android | Архитектура | OpenCode Desktop | Статус |
 | --- | --- | --- | --- |
 | 11 и новее | `arm64-v8a` | 2.6.7 | Неофициальная тестовая сборка |
 
-**В разработке: 0.4.1.** Здесь собраны изменения следующего выпуска. [Результаты аудита и повторных проверок](AUDIT.md) описывают их текущий статус. Ссылка на APK выше ведёт на проверенную 0.4.0; её исходники доступны по [тегу v0.4.0-preview](https://github.com/WenxyManfy/opencode-mobile/tree/v0.4.0-preview).
+**В 0.4.1** терминал открывается в папке чата, в сравнении Git видны новые файлы из вложенных папок, а при повороте экрана закрытая клавиатура остаётся скрытой. В системных «Файлах» старые проекты из `desktop/Documents` доступны через раздел **OpenCode · Documents**. [Все изменения](PORT.md#что-изменилось-в-041) · [Результаты аудита и повторных проверок](AUDIT.md)
 
 | Переписка и правка | Изменения Git | Терминал |
 |:---:|:---:|:---:|
 | ![Переписка агента с вложением и правкой Android.txt](docs/screenshots/chat.png) | ![Две добавленные строки в сравнении Git](docs/screenshots/git-diff.png) | ![Вывод git status и рабочая папка терминала](docs/screenshots/terminal.png) |
 
-Снимки 0.4.1 в эмуляторе Android 14. Использованы тестовые переписка и клавиатура. Интерфейс собран из исходников [OpenCode Desktop](https://github.com/anomalyco/opencode/tree/e78283a2217c8c7501c5b45a4687ab1781f8e8c2/packages/desktop) на [Rune](https://github.com/anomalyco/rune/tree/591bc516d500b169855c176a50eab40f38c11dec).
+[Скачать галерею 0.4.1](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.4.1-preview/OpenCode-Mobile-0.4.1-screenshots.zip) — 37 снимков в эмуляторе Android 14, 10 сравнений с Windows и 11 с Android 0.4.0. Распакуйте ZIP и откройте `index.html` без подключения к сети. Использованы тестовые переписка и клавиатура. Интерфейс собран из исходников [OpenCode Desktop](https://github.com/anomalyco/opencode/tree/e78283a2217c8c7501c5b45a4687ab1781f8e8c2/packages/desktop) на [Rune](https://github.com/anomalyco/rune/tree/591bc516d500b169855c176a50eab40f38c11dec).
+
+<details>
+<summary>Проверить загрузку · сборка 11, 127,0 МиБ</summary>
+
+SHA-256 файла `OpenCode-arm64-v8a-preview.apk`:
+
+```text
+a9221771f7348b9dd970cc3002e3ac50dafddc7739b15b346e04b5e49de726dd
+```
+
+</details>
 
 ## Первый проект
 
