@@ -23,10 +23,16 @@ export async function readEndpoint(stdout: ReadableStream<Uint8Array>) {
 }
 
 // Keep the preview out of the workstation's profile. Read the endpoint from a private pipe.
-export async function launch(home: string, port = 0, fixture = false, dataKey?: Uint8Array) {
+export async function launch(
+  home: string,
+  port = 0,
+  fixture = false,
+  dataKey?: Uint8Array,
+  bundle = service,
+) {
   mkdirSync(home, { recursive: true })
   const script = join(home, "server.mjs")
-  copyFileSync(service, script)
+  copyFileSync(bundle, script)
   const env = {
     SystemRoot: process.env.SystemRoot,
     PATH: process.env.PATH,

@@ -1,4 +1,4 @@
-// Windows migration exercise using the 0.2.0 runtime embedded in our archived ARM64 APK.
+// Exercise migration on Windows using the archived Android bundles and a disposable profile.
 import assert from "node:assert/strict"
 import { randomBytes } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
@@ -8,17 +8,34 @@ import { Readable } from "node:stream"
 import { service } from "./bundle"
 import { signingCertificate } from "./check"
 import { launch } from "./service"
-import { apk, run, scratch, sha } from "./tools"
-import { request } from "../tests/chat-client"
+import { apk, dirs, run, scratch, sha } from "./tools"
+import { pauseTimer, runTimer } from "../tests/automation-client"
+import {
+  checkCatalog,
+  config,
+  connectProvider,
+  continueLongChat,
+  events,
+  importLongChat,
+  model,
+  request,
+} from "../tests/chat-client"
 
-const previous = join(dirname(apk), "0.2.0", basename(apk))
-assert.equal(await sha(previous), "7f36dec72e49c209cd6fc099422b41f090acd90181547e7a5f66a759ab0bb39b")
+const from = Bun.argv[2] ?? "0.2.0"
+assert.ok(from === "0.2.0" || from === "0.4.1", "Expected 0.2.0 or 0.4.1")
+const previous = join(dirname(apk), from, basename(apk))
+const digest =
+  from === "0.2.0"
+    ? "7f36dec72e49c209cd6fc099422b41f090acd90181547e7a5f66a759ab0bb39b"
+    : "a9221771f7348b9dd970cc3002e3ac50dafddc7739b15b346e04b5e49de726dd"
+assert.equal(await sha(previous), digest)
+assert.notEqual(await sha(apk), digest, "Use a different target APK")
 assert.equal(signingCertificate(previous), signingCertificate(apk), "Certificate changed")
 const home = mkdtempSync(join(scratch, "ocm-upgrade-"))
 const directory = join(home, "projects/Workspace")
 const script = join(home, "runtime.mjs")
 
-async function createHistory() {
+async function legacyHistory() {
   const lib = "lib/arm64-v8a/libopencode_mobile.so"
   run(["jar", "xf", previous, lib], home)
   const bytes = readFileSync(join(home, lib))
@@ -78,7 +95,7 @@ async function createHistory() {
     await send({ op: "quit" })
     await proc.stdin.end()
     assert.equal(await proc.exited, 0)
-    return id
+    return { id, from: "0.2.0" as const }
   } finally {
     clearTimeout(timer)
     if (proc.exitCode === null) proc.kill()
@@ -86,11 +103,48 @@ async function createHistory() {
   }
 }
 
+async function recentHistory(key: Uint8Array) {
+  const old = join(home, "previous")
+  await Bun.write(join(home, "config/opencode.json"), config)
+  const bundle = join(old, "assets/server.mjs")
+  dirs(old)
+  run(["jar", "xf", previous, "assets/server.mjs"], old)
+  assert.equal(await sha(bundle), "13a8f0ed4f8f78ceaa37f3c79823b5ae92c2e635ffd80085b883f2beea815574")
+  const api = await launch(home, 0, true, key, bundle)
+  try {
+    const stream = await events(api)
+    try {
+      await checkCatalog(api, stream)
+      await connectProvider(api, stream)
+      const session = await request(api, "session", {
+        title: "Из старой версии",
+        location: { directory },
+        model,
+        agent: "build",
+      })
+      const id = (await session.json()).data.id as string
+      assert.match(id, /^ses_/)
+      await (await request(api, `session/${id}/prompt`, { text: "До обновления" })).arrayBuffer()
+      await stream.next("session.execution.succeeded")
+      await Bun.write(join(directory, "example.txt"), "Документ")
+      const chat = await importLongChat(api, directory, "xingchi-2")
+      const timer = await pauseTimer(api, directory)
+      return { id, chat, timer, from: "0.4.1" as const }
+    } finally {
+      stream.close()
+    }
+  } finally {
+    await api.close()
+  }
+}
+
 try {
   run(["jar", "xf", apk, "assets/server.mjs"], home)
   assert.equal(await sha(join(home, "assets/server.mjs")), await sha(service), "Rebuild the APK first")
-  const id = await createHistory()
-  const api = await launch(home, 0, true, randomBytes(32))
+  const key = randomBytes(32)
+  const saved = from === "0.2.0" ? await legacyHistory() : await recentHistory(key)
+  const { id } = saved
+  const api = await launch(home, 0, true, key, join(home, "assets/server.mjs"))
   try {
     const read = async (path: string) => (await request(api, path)).text()
     const sessions = await read("session")
@@ -100,8 +154,25 @@ try {
       await read(`fs/read/example.txt?location%5Bdirectory%5D=${encodeURIComponent(directory)}`),
       "Документ",
     )
+    if (saved.from === "0.4.1") {
+      // Continue through the stored connection, with no second connect/key request.
+      const stream = await events(api)
+      try {
+        await checkCatalog(api, stream)
+        await (await request(api, `session/${id}/prompt`, { text: "После обновления" })).arrayBuffer()
+        await stream.next("session.execution.succeeded")
+        const log = await read(`session/${id}/message?order=asc`)
+        assert.ok(log.includes("До обновления") && log.includes("После обновления"))
+        assert.equal(log.split("Ответ получен").length, 3)
+        assert.ok(!log.includes("local-test-key"))
+      } finally {
+        stream.close()
+      }
+      await continueLongChat(api, saved.chat)
+      await runTimer(api, saved.timer)
+    }
     console.log(
-      "Windows migration: signing certificate, session ID, title, transcript and UTF-8 file verified",
+      `Windows migration from ${from}: signing certificate, session ID, title, transcript and UTF-8 file verified`,
     )
   } finally {
     await api.close()

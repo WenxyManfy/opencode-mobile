@@ -247,9 +247,14 @@ export async function importCheck(api: Endpoint, id: string, directory: string) 
   return imported.data.id
 }
 
-// Import 99 completed steps through the real API. One request for a summary
-// must precede the new user message, which must still receive its own reply.
-export async function checkRestoredCompaction(api: Endpoint, directory: string, providerID = "xingchi") {
+async function history(api: Endpoint, id: string) {
+  const response = await request(api, `session/${id}/message?order=desc&limit=200`)
+  const { data } = (await response.json()) as { data: { id: string; type: string; status?: string }[] }
+  return data.reverse()
+}
+
+// Keep import and continuation separate so a different APK can reopen the same database.
+export async function importLongChat(api: Endpoint, directory: string, providerID: string) {
   const location = { directory }
   const model = { providerID, id: "test-chat" }
   const session = (await (
@@ -259,13 +264,7 @@ export async function checkRestoredCompaction(api: Endpoint, directory: string, 
   await (await request(api, `session/${id}/prompt`, { text: "Seed" })).arrayBuffer()
   await (await request(api, `experimental/session/${id}/wait`, {})).arrayBuffer()
   const info = ((await (await request(api, `session/${id}`)).json()) as { data: object }).data
-  const history = async (target: string) =>
-    (
-      (await (await request(api, `session/${target}/message?order=desc&limit=200`)).json()) as {
-        data: { id: string; type: string; status?: string }[]
-      }
-    ).data.reverse()
-  const seed = await history(id)
+  const seed = await history(api, id)
   const pair = seed.filter((m) => m.type === "user" || m.type === "assistant")
   assert.deepEqual(
     pair.map((x) => x.type),
@@ -282,11 +281,19 @@ export async function checkRestoredCompaction(api: Endpoint, directory: string, 
   await (
     await request(api, "experimental/session/import", { info: { ...info, id: copy }, messages, location })
   ).arrayBuffer()
-  assert.equal((await history(copy)).filter((m) => m.type === "assistant").length, 99)
+  return { copy, providerID }
+}
+
+// The summary must precede the new user message, which must still receive its own reply.
+export async function continueLongChat(api: Endpoint, chat: Awaited<ReturnType<typeof importLongChat>>) {
+  const { copy, providerID } = chat
+  const before = await history(api, copy)
+  assert.equal(before.filter((m) => m.type === "assistant").length, 99)
+  assert.ok(!before.some((m) => m.type === "compaction"))
   const text = "Continue after 99 steps"
   await (await request(api, `session/${copy}/prompt`, { text })).arrayBuffer()
   await (await request(api, `experimental/session/${copy}/wait`, {})).arrayBuffer()
-  const result = await history(copy)
+  const result = await history(api, copy)
   assert.equal(result.filter((m) => m.type === "compaction").length, 1)
   const index = result.findIndex((m) => m.type === "compaction" && m.status === "completed")
   assert.ok(index >= 0 && JSON.stringify(result[index]).includes("Local checkpoint complete"))
@@ -299,6 +306,10 @@ export async function checkRestoredCompaction(api: Endpoint, directory: string, 
   console.log(
     `Restored 99-step chat (${providerID}): one completed compaction before the next prompt and reply`,
   )
+}
+
+export async function checkRestoredCompaction(api: Endpoint, directory: string, providerID = "xingchi") {
+  await continueLongChat(api, await importLongChat(api, directory, providerID))
 }
 
 export async function terminal(api: Endpoint, pty: string, commands: string, expected = "verified-pty") {
