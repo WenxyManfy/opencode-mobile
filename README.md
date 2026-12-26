@@ -16,7 +16,7 @@
 |:---:|:---:|:---:|
 | ![Переписка агента с вложением и правкой Android.txt](docs/screenshots/chat.png) | ![Две добавленные строки в сравнении Git](docs/screenshots/git-diff.png) | ![Вывод git status и рабочая папка терминала](docs/screenshots/terminal.png) |
 
-[Скачать галерею 0.4.1](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.4.1-preview/OpenCode-Mobile-0.4.1-screenshots.zip) — 37 снимков в эмуляторе Android 14, 10 сравнений с Windows и 11 с Android 0.4.0. Распакуйте ZIP и откройте `index.html` без подключения к сети. Использованы тестовые переписка и клавиатура. Интерфейс собран из исходников [OpenCode Desktop](https://github.com/anomalyco/opencode/tree/e78283a2217c8c7501c5b45a4687ab1781f8e8c2/packages/desktop) на [Rune](https://github.com/anomalyco/rune/tree/591bc516d500b169855c176a50eab40f38c11dec).
+[Скачать галерею 0.4.1](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.4.1-preview/OpenCode-Mobile-0.4.1-screenshots.zip) — 37 полноэкранных снимков в эмуляторе Android 14, 10 сравнений с Windows и 11 с Android 0.4.0. Распакуйте ZIP и откройте `index.html` без подключения к сети. Переписка тестовая. Интерфейс собран из исходников [OpenCode Desktop](https://github.com/anomalyco/opencode/tree/e78283a2217c8c7501c5b45a4687ab1781f8e8c2/packages/desktop) на [Rune](https://github.com/anomalyco/rune/tree/591bc516d500b169855c176a50eab40f38c11dec).
 
 <details>
 <summary>Проверить загрузку · сборка 11, 127,0 МиБ</summary>
