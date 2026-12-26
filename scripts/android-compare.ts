@@ -68,6 +68,7 @@ const path = join(
 const page = `<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<link rel="icon" href="data:,">
 <title>OpenCode · Android ${previous} и ${current}</title>
 <style>
 *{box-sizing:border-box}body{background:#161616;color:#f4f4f4;font:15px/1.45 system-ui;margin:0 auto;max-width:1430px;padding:18px 3vw}header,nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}h1{font-size:clamp(20px,3vw,28px);letter-spacing:-.035em;margin:0 auto 0 0}p{color:#d0d0d0;margin:13px 0}nav{margin:12px 0}nav a,button{background:none;color:inherit;padding:6px 11px;text-decoration:none;border:1px solid #494949;border-radius:7px;cursor:pointer;font:inherit}nav a[aria-current=true],button[aria-pressed=true]{background:#eee;color:#141414}a:focus-visible,button:focus-visible{outline:2px solid #98ccfc;outline-offset:3px}
