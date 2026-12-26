@@ -10,7 +10,15 @@ const checkpointProvider = {
 export const config = JSON.stringify({
   model: "mobile/test-chat",
   providers: {
-    xingchi: checkpointProvider,
+    xingchi: {
+      ...checkpointProvider,
+      models: {
+        "test-chat": {
+          ...checkpointProvider.models["test-chat"],
+          capabilities: { input: ["text", "image"], output: ["text"], tools: true },
+        },
+      },
+    },
     "xingchi-2": checkpointProvider,
     "xingchi-3": checkpointProvider,
     mobile: {

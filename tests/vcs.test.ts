@@ -20,6 +20,51 @@ test("Desktop VCS: init, branches, UTF-8 diff, restore, local push and clone", a
   }
 }, 60000)
 
+test("Review: a large untracked folder cannot displace a tracked edit from the patch budget", async () => {
+  const home = mkdtempSync(join(scratch, "ocm-budget-"))
+  const directory = join(home, "projects", "Workspace")
+  const git = (...args: string[]) => {
+    const job = Bun.spawnSync(["git", ...args], {
+      cwd: directory,
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HOME: home,
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+    })
+    if (!job.success) throw Error(job.stderr.toString())
+  }
+  try {
+    const file = join(directory, "z.ts")
+    await Bun.write(file, "export const value = 45\n")
+    git("init", "--template=", "-b", "main")
+    git("add", "--", "z.ts")
+    git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-m", "seed")
+    await Bun.write(file, "export const value = 46\n")
+    const text = "a".repeat(5_100_000) + "\n"
+    for (const name of ["1.txt", "2.txt"]) await Bun.write(join(directory, "a", name), text)
+    const api = await launch(home)
+    try {
+      const stream = await events(api)
+      await checkCatalog(api, stream).finally(() => stream.close())
+      const query = `location%5Bdirectory%5D=${encodeURIComponent(directory)}&mode=working&untracked=files`
+      const changes: { file: string; patch: string }[] = (
+        await (await request(api, `vcs/diff?${query}`)).json()
+      ).data
+      expect(changes.map((item) => item.file)).toEqual(["a/1.txt", "a/2.txt", "z.ts"])
+      expect(changes[0].patch.length).toBeGreaterThan(5_100_000)
+      expect(changes[1].patch.length).toBeLessThan(200)
+      expect(changes[2].patch).toContain("-export const value = 45")
+      expect(changes[2].patch).toContain("+export const value = 46")
+    } finally {
+      await api.close()
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 3 })
+  }
+}, 60000)
+
 test("Review: reading a folder leaves it alone; explicit init shows existing files before the first commit", async () => {
   const home = mkdtempSync(join(scratch, "ocm-review-"))
   try {

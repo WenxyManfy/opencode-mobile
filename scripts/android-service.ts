@@ -13,6 +13,7 @@ import { pauseTimer, runTimer } from "../tests/automation-client"
 import { initialFiles, undoCheck } from "../tests/undo-client"
 import { blockedConfig, instructionCheck, terminalCheck } from "../tests/project-client"
 import { watchCheck } from "../tests/watch-client"
+import { imageCheck, imageConfig, type ImageMode } from "../tests/image-client"
 import {
   checkCatalog,
   checkRestoredCompaction,
@@ -31,6 +32,23 @@ import {
 import versions from "../versions.json"
 
 const { command, adb, shell, folder } = await emulator()
+
+async function images(api: Endpoint, directory: string, mode: ImageMode) {
+  const name = "Мой снимок.png"
+  const remote = `${directory}/${name}`
+  await imageCheck(
+    api,
+    directory,
+    mode,
+    async (bytes) => {
+      const source = join(work, folder, "source.png")
+      await Bun.write(source, bytes)
+      adb("push", "-Z", source, remote)
+      return `file://${directory}/${encodeURIComponent(name)}`
+    },
+    async () => Buffer.from(shell("base64", `'${remote}'`), "base64"),
+  )
+}
 
 // Run outside the chat fixture. Only this disposable checkout has an initial commit.
 async function checkout(api: Endpoint) {
@@ -183,6 +201,7 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
     repo.directory,
   )
   await checkRestoredCompaction(api, directory, "xingchi-2")
+  await images(api, directory, "default")
   return id
 }
 
@@ -322,28 +341,42 @@ try {
     bun: "libbun.so",
   }))
     shell("ln", "-s", `${home}/${lib}`, `${home}/bin/${name}`)
-  await gitHTTPS(command, home)
+  const imagesOnly = Bun.argv.includes("--images")
+  if (!imagesOnly) await gitHTTPS(command, home)
   // Windows adb shell -T can truncate stdin at Ctrl-Z. Only the disposable test
   // profile crosses this pipe; the real Android launcher writes 32 raw bytes.
   const key = Buffer.from(randomBytes(24).toString("base64"), "ascii")
   assert.equal(key.length, 32)
   const directory = `${home}/projects/Workspace`
-  const { id, timer } = await launch(home, key, async (api) => ({
-    id: await exercise(api, directory),
-    timer: await pauseTimer(api, directory),
-  }))
-  await launch(home, key, async (api) => {
-    const credentials = await (await request(api, "credential")).text()
-    assert.ok(credentials.includes("local-test-key"))
-    assert.ok((await (await request(api, `session/${id}/message`)).text()).includes("Ответ получен"))
-    const location = `location%5Bdirectory%5D=${encodeURIComponent(directory)}`
-    assert.equal(
-      await (await request(api, `fs/read/src/${encodeURIComponent("Тест.txt")}?${location}`)).text(),
-      "Проект на Android",
-    )
-    console.log("Restart: encrypted provider entry, SQLite chat and UTF-8 file restored")
-    await runTimer(api, timer)
-  })
+  if (imagesOnly) {
+    // Reopen with each config so the watcher cannot apply a setting mid-prompt.
+    for (const mode of ["default", "custom", "disabled"] as const) {
+      await Bun.write(file, imageConfig(mode))
+      adb("push", "-Z", file, `${home}/config/`)
+      await launch(home, key, async (api) => {
+        const stream = await events(api)
+        await checkCatalog(api, stream).finally(() => stream.close())
+        await images(api, directory, mode)
+      })
+    }
+  } else {
+    const { id, timer } = await launch(home, key, async (api) => ({
+      id: await exercise(api, directory),
+      timer: await pauseTimer(api, directory),
+    }))
+    await launch(home, key, async (api) => {
+      const credentials = await (await request(api, "credential")).text()
+      assert.ok(credentials.includes("local-test-key"))
+      assert.ok((await (await request(api, `session/${id}/message`)).text()).includes("Ответ получен"))
+      const location = `location%5Bdirectory%5D=${encodeURIComponent(directory)}`
+      assert.equal(
+        await (await request(api, `fs/read/src/${encodeURIComponent("Тест.txt")}?${location}`)).text(),
+        "Проект на Android",
+      )
+      console.log("Restart: encrypted provider entry, SQLite chat and UTF-8 file restored")
+      await runTimer(api, timer)
+    })
+  }
 } finally {
   shell("rm", "-rf", home)
 }

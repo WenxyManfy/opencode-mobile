@@ -70,6 +70,7 @@ function credentials(source: string) {
 export async function bundle() {
   const core = join(root, "node_modules", "@opencode", "core")
   const pkg = await Bun.file(join(core, "package.json")).json()
+  const imageImports = new Set<string>()
   let bound = false
   let listening = false
   let storage = false
@@ -78,6 +79,7 @@ export async function bundle() {
   let instructionRoot = false
   let instructionReader = false
   let configWatch = false
+  let patchBudget = false
   mkdirSync(assets, { recursive: true })
   const build = await Bun.build({
     entrypoints: [join(root, "runtime/server.ts")],
@@ -115,6 +117,13 @@ export async function bundle() {
           builder.onResolve({ filter: /^ocm:instructions$/ }, () => ({
             path: join(root, "runtime/instructions.ts"),
           }))
+          // The attachment service and the project icon scanner load Photon lazily.
+          // Keep both on the same mobile decoder and memory budget.
+          builder.onResolve({ filter: /^\.\.\/image\/photon\.js$/ }, ({ importer }) => {
+            if (!/[\\/]@opencode[\\/]core[\\/]dist[\\/]chunks[\\/][^\\/]+\.js$/.test(importer)) return
+            imageImports.add(importer)
+            return { path: join(root, "runtime/image.ts") }
+          })
           builder.onLoad(
             {
               filter: /[\\/]@opencode[\\/]server[\\/]dist[\\/]chunks[\\/].+\.js$/,
@@ -151,6 +160,35 @@ export async function bundle() {
             },
             async ({ path }) => {
               const source = await Bun.file(path).text()
+              if (source.includes("// src/plugin/vcs/git.ts")) {
+                // Expanding an untracked directory can consume the entire 10 MB diff budget
+                // before the first tracked edit. Allocate tracked patches first, then restore
+                // the server's original file order. Leave summaries and both limits alone.
+                const loop = "for (const item of list.toSorted((a, b) => a.file.localeCompare(b.file))) {"
+                const end = "  return next;\n});\nvar diffAgainstRef ="
+                if (
+                  patchBudget ||
+                  !source.includes(
+                    "var files = Effect.fnUntraced(function* (ctx, ref, list, map, batch, options)",
+                  ) ||
+                  source.split(loop).length !== 2 ||
+                  source.split(end).length !== 2
+                )
+                  throw Error("Review OpenCode Git patch ordering")
+                patchBudget = true
+                return {
+                  contents: source
+                    .replace(
+                      loop,
+                      `const priority = ref && options?.untracked === "files";
+  const byName = (a, b) => a.file.localeCompare(b.file);
+  const ordered = priority ? (a, b) => Number(a.code === "??") - Number(b.code === "??") || byName(a, b) : byName;
+  for (const item of list.toSorted(ordered)) {`,
+                    )
+                    .replace(end, "  if (priority) next.sort(byName);\n" + end),
+                  loader: "js",
+                }
+              }
               if (source.includes("// src/config/watch.ts")) {
                 // The recursive Parcel backend isn't shipped. Reuse OpenCode's own entry
                 // watcher for the filenames from ConfigDiscovery, including atomic saves.
@@ -229,6 +267,8 @@ export async function bundle() {
   if (!build.success || build.outputs.length !== 1)
     throw Error(`Server bundle: ${build.logs.join("\n")} ${build.outputs.map((x) => x.path)}`)
   if (!bound || !listening || !storage) throw Error("Review OpenCode server adapters for this version")
+  if (imageImports.size !== 2) throw Error("Review OpenCode image normalization and project icon imports")
+  if (!patchBudget) throw Error("Review OpenCode Git patch ordering")
   if (!terminalCwd || !instructionDiscovery || !instructionRoot || !instructionReader || !configWatch)
     throw Error("Review OpenCode project and terminal adapters for this version")
   const code = await build.outputs[0].text()

@@ -66,6 +66,23 @@ globalThis.fetch = Object.assign(
     }
     const delta = (text: string, finish_reason: string | null) =>
       `data: ${JSON.stringify({ id: "chatcmpl-local", object: "chat.completion.chunk", created: 10, model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason }] })}\n\n`
+    // Inspect what the provider received, without logging or returning the image data.
+    if (
+      last?.role === "user" &&
+      Array.isArray(last.content) &&
+      last.content.some((p) => p.text === "check-image")
+    ) {
+      const sizes = []
+      for (const part of last.content) {
+        if (part.type !== "image_url") continue
+        const [mime, data] = String(part.image_url.url).split(";base64,")
+        const meta = await new Bun.Image(Buffer.from(data, "base64")).metadata()
+        sizes.push([meta.width, meta.height, meta.format, mime])
+      }
+      return new Response(delta("SIZES" + JSON.stringify(sizes), "stop") + "data: [DONE]\n\n", {
+        headers: { "Content-Type": "text/event-stream" },
+      })
+    }
     const messages = JSON.stringify(body.messages)
     if (messages.includes("inspect-project-rules")) {
       const markers = new Set(Array.from(messages.matchAll(/OCM-RULE-([A-Z]+)/g), (m) => m[1]))

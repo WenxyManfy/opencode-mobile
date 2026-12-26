@@ -199,6 +199,10 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     assert.ok(server.includes(text), text)
   assert.ok(!/[a-zA-Z]:\\\\[^"\n]*\\\\node_modules\\\\/.test(server), "Server contains a Windows build path")
   assert.ok(!server.includes("local-test-key"), "Test provider found in packaged service")
+  if (Number(versionCode) >= 12) {
+    assert.ok(server.includes("new Bun.Image"), "Missing mobile image adapter")
+    assert.ok(!server.includes("photon worker unavailable"), "Unexpected Photon worker")
+  }
   assert.equal(await sha(join(dir, bin)), android.bunSha256)
   const dex = readFileSync(join(dir, "classes.dex"))
   if (Number(versionCode) >= 11) {
