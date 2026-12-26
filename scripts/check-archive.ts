@@ -6,6 +6,7 @@ import pkg from "../package.json"
 import { signingCertificate } from "./check"
 import { verifyGitSources } from "./git-sources"
 import { apk, sha, tools, run } from "./tools"
+import { captureSources } from "./capture-source"
 
 const version = Bun.argv[2] ?? pkg.version
 assert.match(version, /^\d+\.\d+\.\d+$/, "Expected an archived port version, e.g. 0.3.0")
@@ -30,7 +31,8 @@ if (report.versionCode >= 10) {
 }
 const hashes = new Set<string>()
 const references = new Set<string>()
-let current = 0
+const { current, instrumented } = captureSources(report.sha256, report.captures, report.testApkSha256)
+assert.equal(gallery.match(/ · Тестовая копия · /g)?.length ?? 0, instrumented)
 let pairs = 0
 let comparison = ""
 async function image(file: string, digest: string, width: number, height: number) {
@@ -44,16 +46,19 @@ for (const frame of report.captures) {
   const { name, file, width, height, sha256, reference } = frame
   assert.match(name, /^[a-z0-9-]+$/)
   assert.equal(file, `android/${name}.png`)
-  assert.match(frame.apk, /^[a-f0-9]{64}$/)
   assert.ok(!hashes.has(sha256), `Repeated frame: ${file}`)
   hashes.add(sha256)
   await image(file, sha256, width, height)
   const release = frame.apk === report.sha256
-  if (release) current++
-  assert.ok(gallery.includes(`<figure id="${name}" class="${release ? "current" : "previous"}">`), name)
+  const start = gallery.indexOf(`<figure id="${name}" class="${release ? "current" : "previous"}">`)
+  assert.ok(start >= 0, name)
+  if (report.testApkSha256) {
+    const card = gallery.slice(start, gallery.indexOf("</figure>", start))
+    assert.equal(card.includes(" · Тестовая копия · "), frame.apk === report.testApkSha256, name)
+    assert.ok(card.includes(` · ${frame.apk.slice(0, 10)}</small>`), name)
+  }
   assert.ok(gallery.includes(`<a href="${file}"><img src="${file}"`), file)
   if (!reference) continue
-  assert.ok(release, `Earlier build in comparison: ${file}`)
   assert.match(reference.file, /^reference\/[a-z0-9-]+\.png$/)
   await image(reference.file, reference.sha256, width, height)
   references.add(reference.file)
@@ -67,7 +72,8 @@ for (const frame of report.captures) {
   )
   pairs++
 }
-assert.ok(current > 0)
 assert.equal(hashes.size, readdirSync(join(dir, "android")).length)
 if (pairs) assert.equal(references.size, readdirSync(join(dir, "reference")).length)
-console.log(`Verified APK ${report.versionCode}: ${current}/${hashes.size} current captures, ${pairs} pairs`)
+console.log(
+  `Verified APK ${report.versionCode}: ${current}/${hashes.size} current captures, ${instrumented} test captures, ${pairs} pairs`,
+)

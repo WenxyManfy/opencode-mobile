@@ -9,6 +9,7 @@ import { paired, reference } from "./paired"
 import versions from "../versions.json"
 import pkg from "../package.json"
 import { sourceKit, verifyGitSources } from "./git-sources"
+import { captureSources } from "./capture-source"
 
 type Capture = {
   name: string
@@ -24,7 +25,11 @@ const escape = (s: string) =>
 
 const manifest = Bun.argv[2]
 assert.ok(manifest, "Pass the path to a reviewed Android screenshot manifest")
-const { device, captures } = (await Bun.file(manifest).json()) as { device: string; captures: Capture[] }
+const { device, captures, testApkSha256 } = (await Bun.file(manifest).json()) as {
+  device: string
+  captures: Capture[]
+  testApkSha256?: string
+}
 assert.ok(device && Array.isArray(captures) && captures.length)
 const destination = join(dirname(apk), pkg.version)
 assert.ok(!existsSync(destination), `Archive already exists: ${destination}`)
@@ -35,10 +40,7 @@ const versionCode = Number(
 )
 assert.ok(Number.isSafeInteger(versionCode) && versionCode > 0)
 assert.equal((await Bun.file(`${apk}.sha256`).text()).trim(), `${digest}  ${basename(apk)}`)
-assert.ok(
-  captures.some((c) => c.apk === digest),
-  "Include at least one capture of the release APK",
-)
+const { current, instrumented } = captureSources(digest, captures, testApkSha256)
 const temp = mkdtempSync(join(dirname(apk), ".archive-"))
 try {
   dirs(join(temp, "android"))
@@ -56,7 +58,6 @@ try {
   const unique = new Set<string>()
   for (const c of captures) {
     assert.match(c.name, /^[a-z0-9-]+$/)
-    assert.match(c.apk, /^[0-9a-f]{64}$/)
     assert.match(c.file, /\.png$/i)
     const file = `android/${c.name}.png`
     const out = join(temp, file)
@@ -79,7 +80,6 @@ try {
       sha256: hash,
     }
     if (c.reference) {
-      assert.equal(c.apk, digest, "Compare Windows only with the archived APK")
       const pair = { ...frame, reference: await reference(temp, c.reference, width, height) }
       frames.push(pair)
       pairs.push(pair)
@@ -93,15 +93,20 @@ try {
     device,
     apk: basename(apk),
     sha256: digest,
+    testApkSha256,
     certificate,
     sources,
     sourcesSha256,
     captures: frames,
   }
   await Bun.write(join(temp, "android.json"), JSON.stringify(report, null, 2) + "\n")
-  const current = frames.filter((f) => f.apk === digest).length
   const cards = frames.map((f) => {
-    const label = f.apk === digest ? `Сборка ${versionCode}` : "Ранняя сборка"
+    const label =
+      f.apk === digest
+        ? `Сборка ${versionCode}`
+        : f.apk === testApkSha256
+          ? "Тестовая копия"
+          : "Ранняя сборка"
     const link = "reference" in f ? `<a href="compare.html#${f.name}">Сравнить с Windows</a>` : ""
     return `<figure id="${f.name}" class="${f.apk === digest ? "current" : "previous"}"><a href="${f.file}"><img src="${f.file}" width="${f.width}" height="${f.height}" alt="${escape(f.title)}" loading="lazy"></a>
 <figcaption><b>${escape(f.title)}</b><p>${escape(f.detail)}</p><small>${f.width} × ${f.height} · ${label} · ${f.apk.slice(0, 10)}</small>${link}</figcaption></figure>`
@@ -115,6 +120,7 @@ try {
 label,figcaption>a{display:block;margin-top:10px;font-size:14px}input{accent-color:#98ccfc}body:has(#current:checked) .previous{display:none}figure:target{outline:2px solid #98ccfc;outline-offset:6px;scroll-margin:12px}
 </style></head><body><header><h1>OpenCode ${versions.opencode} · Android ${pkg.version} Preview</h1>
 <p>${escape(device)}. Снимков установленного приложения: ${frames.length}. Нажмите на снимок, чтобы открыть оригинал. В переписке использован локальный тестовый провайдер.</p>
+${instrumented ? `<p>Снимков из тестовой копии: ${instrumented}. В ней проверяли действия агента в отдельных проектах. Эту копию в выпуск не включали.</p>` : ""}
 <nav>${pairs.length ? '<a href="compare.html">Сравнить с Windows</a>' : ""}<a href="${basename(apk)}">APK для ARM64</a><a href="${basename(apk)}.sha256">SHA-256</a>${sources ? `<a href="${sources}">Исходники Git и библиотек</a>` : ""}<a href="android.json">Данные снимков и сборок</a></nav>
 ${current < frames.length ? `<label><input type="checkbox" id="current"> Только сборка ${versionCode} (${current} из ${frames.length})</label>` : ""}</header>
 <main>${cards.join("\n")}</main></body></html>\n`,

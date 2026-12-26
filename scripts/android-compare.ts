@@ -21,6 +21,7 @@ async function release(version: string) {
     assert.ok(frame, `${version}: missing ${name}`)
     assert.equal(frame.file, `android/${name}.png`)
     assert.match(frame.apk, /^[a-f0-9]{64}$/)
+    assert.notEqual(frame.apk, data.testApkSha256, "Test APKs cannot stand in for published versions")
     const path = join(dir, frame.file)
     const bytes = await Bun.file(path).bytes()
     assert.equal(new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), frame.sha256)
