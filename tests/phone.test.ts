@@ -41,6 +41,21 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
     's.automations_shown() => t!("automations.title")',
   )
   expect(files.get("apps/desktop/src/shell/view/titlebar.rs")).toContain("s.automations_shown(),")
+  expect(files.get("features/tips/src/queue.rs")).toContain(
+    'Tip::Browse => !cfg!(target_os = "android") && !installed.browse',
+  )
+  const permission = files.get("crates/session-view/src/dock/permission.rs")!
+  expect(permission).toContain(
+    'let main = answer("perm-once", t!("ui.permission.allowOnce"), Variant::Submit, "once");',
+  )
+  expect(permission).not.toContain('answer("perm-always"')
+  expect(permission).toContain('answer("perm-deny", t!("ui.permission.deny"), Variant::Neutral, "reject")')
+  expect(permission).toContain("let approve = if !can_save {")
+  const menu = files.get("apps/desktop/src/session/timeline/permission/mod.rs")!
+  expect(menu).toContain('Item::new("always", t!("ui.permission.allowAlways"))')
+  expect(menu).toContain(
+    "if let Some(decision) = picked && matches_dock(s, &id, &server, session.as_deref())",
+  )
   const folder = files.get("features/projects/src/remote_picker/view.rs")!
   expect(folder).toContain('key("directory-picker-zip")')
   expect(folder).toContain('key("directory-picker-zip-error")')
@@ -49,6 +64,10 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   expect(policy).toContain("walked[anchor.len()..]")
   expect(policy).toContain("libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY")
   expect(folder).toContain("wire_nav_btn(chip, to).build(k).shrink().min_w(0.0)")
+  expect(folder).toContain("o.local_zip() && ops.window(host.zoom())[0] < 480.0")
+  expect(folder).toContain("ops.wire_nav_btn(entry, path).build(k).focus_default(p).shrink().min_w(0.0)")
+  expect(folder).toContain("let name = opencode_kit::path::basename(path)")
+  expect(folder).toContain("chosen = chosen.help(full)")
   expect(files.get("apps/desktop/src/workspace/lifecycle/launch/onboarding.rs")).toContain(
     'join("projects/Workspace")',
   )
@@ -81,10 +100,17 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   expect(rewind).toContain("undo.session != sid || undo.server != s.rewind_server()")
   expect(rewind).toContain('let Some(files) = revert["files"].as_array() else { return }')
   expect(rewind).toContain("status_toast::update_id(s, updated.id, updated,")
+  expect(rewind).toContain("let focused = self.composer.focused;")
+  expect(rewind).toContain("Список файлов пуст. Проверьте правки на диске.")
+  const toast = files.get("crates/opencode-ui/src/toast/view.rs")!
+  expect(toast).toContain("crate::style::safe_area()[2].max(crate::style::keyboard_inset())")
+  expect(toast).toContain("bottom.max(floor + height + 8.0).min(room)")
+  expect(rewind).not.toContain("let focused = self.composer.focused ||")
   expect(files.get("features/history/src/rewind/mod.rs")).toContain(
     "*attempt == undo.attempt && message == target && revert.expected().is_none()",
   )
   expect(files.get("apps/desktop/src/shell/chrome/status_toast.rs")).toContain("Возврат к сообщению")
+  expect(files.get("apps/desktop/src/shell/chrome/status_toast.rs")).toContain("show(s, e, Some(15.0))")
   const narrowTerminal = files.get("features/terminal-surface/src/narrow.rs")!
   expect(narrowTerminal).toContain("ops.failed_pane(p, &state.wk, size)")
   expect(narrowTerminal).toContain("grid::render_narrow_terminal_pane(self, p, wk, None, size,")
@@ -98,6 +124,13 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   expect(changes).toContain("scope == ReviewFetchScope::Full && server.android_embedded()")
   expect(changes.match(/&untracked=\{untracked\}&context=/g)).toHaveLength(2)
   expect(files.get("features/review/src/focus.rs")).toContain("!sr.narrow.is_open(path)")
+  expect(files.get("features/review/src/focus.rs")).toContain(
+    "crate::mobile::reveal_file(sr, path, wrap, tx)",
+  )
+  const flat = files.get("features/review/src/mobile/flat.rs")!
+  expect(flat).toContain("match NarrowMode::for_session(wrap, sr)")
+  expect(flat).toContain('with_row_key(b"nr:h:", &encode_file_key(path), Some(density)')
+  expect(flat).toContain('tx.scroll_key_to(format!("narrow-review-item-{path}"), 0.0)')
   expect(files.get("apps/desktop/src/plugin_host/native/diff.rs")).toContain("sr.defer_focus(path, None,")
   const vcs = readFileSync(join(root, "android/phone/vcs_client.rs"), "utf8")
   expect(vcs.match(/"POST"/g)).toHaveLength(1)
@@ -105,6 +138,9 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   expect(vcs).toContain("/api/vcs?{query}")
   expect(vcs).toContain('info.provider.as_deref() == Some("git")')
   expect(files.get("features/review/src/mobile/mod.rs")).toContain("crate::android_git::action(s, p, id)")
+  const review = files.get("features/review/src/mobile/mod.rs")!
+  expect(review).toContain('sr.needs_full_hydration() => t!("plugin.review.loadingChanges")')
+  expect(review).toContain("sr.load.failed()")
   expect(files.get("plugins/review/panel.js")).toContain("main.push(noGit(env, doc))")
   expect(
     files.get("apps/desktop/src/plugin_host/native/diff/versions.rs")?.match(/git_init.hash/g),

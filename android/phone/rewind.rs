@@ -20,14 +20,18 @@ fn android_rewind_result(s: &mut App, data: &Value, sid: &str) {
     // An empty list can also mean no usable Git snapshot. Only report what
     // the service recorded, never that every file was successfully restored.
     let detail = match (opencode_i18n::locale().id(), files.len()) {
-        ("ru", 0) => "Служба не сообщила об изменениях файлов.".to_owned(),
+        ("ru", 0) => "Список файлов пуст. Проверьте правки на диске.".to_owned(),
         ("ru", n) => format!("Файлов в откате: {n}"),
-        ("en", 0) => "The service reported no file changes.".to_owned(),
+        ("en", 0) => "No files listed. Check your changes on disk.".to_owned(),
         ("en", n) => format!("Files in this rewind: {n}"),
         _ => return,
     };
     let mut updated = entry.clone();
-    updated.title = opencode_i18n::t!("session.rewind.toast.title").to_owned();
+    updated.title = match (opencode_i18n::locale().id(), files.is_empty()) {
+        ("ru", true) => "История чата изменена".to_owned(),
+        ("en", true) => "Conversation rewound".to_owned(),
+        _ => opencode_i18n::t!("session.rewind.toast.title").to_owned(),
+    };
     updated.description = Some(detail);
     status_toast::update_id(s, updated.id, updated, Some(status_toast::DURATION));
 }

@@ -18,6 +18,29 @@ export function phoneLayout(adapt: Adapt) {
     })
   }
 
+  // The Chrome Web Store tip covers the bottom of the editor on Android. Filter it in
+  // the normal eligibility check, also used when restoring a previously visible tip.
+  patch("features/tips/src/queue.rs", [
+    [
+      "Tip::Browse => !installed.browse,",
+      'Tip::Browse => !cfg!(target_os = "android") && !installed.browse,',
+    ],
+  ])
+  // A single tap should grant just this request. Preserve the original split button,
+  // session checks and the separate path for requests whose grants cannot be saved.
+  patch("crates/session-view/src/dock/permission.rs", [
+    [
+      'let main = answer("perm-always", t!("ui.permission.allowAlways"), Variant::Submit, "always");',
+      'let main = answer("perm-once", t!("ui.permission.allowOnce"), Variant::Submit, "once");',
+    ],
+  ])
+  patch("apps/desktop/src/session/timeline/permission/mod.rs", [
+    [
+      'Item::new("once", t!("ui.permission.allowOnce"))',
+      'Item::new("always", t!("ui.permission.allowAlways"))',
+    ],
+  ])
+
   // On narrow screens the fixed-width recommendation badge otherwise runs into the Connect button.
   patch("features/settings/src/pages/providers/view.rs", [
     ["popular_row(ops, p, id, name)", "popular_row(ops, p, id, name, !s.narrow_sm())"],
@@ -202,6 +225,12 @@ export function phoneLayout(adapt: Adapt) {
     ],
   ])
   patch("apps/desktop/src/session/timeline/rewind.rs", [
+    // Restoring a draft used to force the IME open and cover the action button
+    // on the first frames. Preserve focus if the user was already editing.
+    [
+      "let focused = self.composer.focused || (!self.fixture_run.stage.is_some_and(|st| st.watch()) && self.has_composer());",
+      "let focused = self.composer.focused;",
+    ],
     [
       "split::ready_module(s).and_then(|m| (m.rewind_landed)(s, ty, data, sid))",
       `let next = $&;
@@ -211,6 +240,12 @@ export function phoneLayout(adapt: Adapt) {
     [/$/, "\n" + view("rewind") + "\n"],
   ])
   patch("apps/desktop/src/shell/chrome/status_toast.rs", [
+    // Keep the pending Undo action through a slow Git snapshot. A matching
+    // session.revert.staged refreshes this entry for the usual five seconds.
+    [
+      /(pub fn rewound\(s: &mut App, undo: UndoRewind\) -> u64 \{[^]*?)show\(s, e, Some\(DURATION\)\)/,
+      "$1show(s, e, Some(15.0))",
+    ],
     [
       'Entry::new(opencode_i18n::t!("session.rewind.toast.title"), None, false)',
       `Entry::new(match opencode_i18n::locale().id() {
@@ -218,6 +253,23 @@ export function phoneLayout(adapt: Adapt) {
             "en" => "Rewinding conversation",
             _ => opencode_i18n::t!("session.rewind.toast.title"),
         }, None, false)`,
+    ],
+  ])
+  // Desktop's overlay spans the whole window on Android, including the area under the
+  // IME. The last measured dock can still be below the keyboard when a toast arrives.
+  patch("crates/opencode-ui/src/toast/view.rs", [
+    [
+      "let stack = stack.h(reach.max(1.0));",
+      `let inset = crate::style::safe_area()[2].max(crate::style::keyboard_inset());
+    let floor = inset + 12.0;
+    let bottom = if narrow && clearance == ComposerClearance::Session && inset > 0.0 {
+        let height = rune::memo::layout_size("composer").map_or(0.0, |size| size[1]);
+        let room = rune::memo::layout_size("window").map_or(floor, |size| {
+            (size[1] - crate::style::safe_area()[0] - reach.max(64.0) - 8.0).max(floor)
+        });
+        bottom.max(floor + height + 8.0).min(room)
+    } else { bottom.max(floor) };
+    $&`,
     ],
   ])
   // On Android the embedded server already loads global plugins in Workspace. Loading a
@@ -387,6 +439,11 @@ $&`,
     ],
     [`.key("directory-picker-header").w_full()`, `$&${listFocus}`],
     [
+      "let titles = header_titles(o, p);",
+      `let compact = o.local_zip() && ops.window(host.zoom())[0] < 480.0;
+    $&`,
+    ],
+    [
       "if !o.recent.is_empty() {",
       `if let Some(error) = o.zip_error() {
         body = body.child(text(error).key("directory-picker-zip-error").font(UI).color(p.text).wrap());
@@ -400,7 +457,8 @@ $&`,
     [".center_y().max_w(214.0).child(avatar)", ".center_y().max_w(214.0).shrink().min_w(0.0).child(avatar)"],
     [
       "let chip = ops.wire_nav_btn(chip, to).build(k);",
-      "let chip = ops.wire_nav_btn(chip, to).build(k).shrink().min_w(0.0);",
+      `let chip = ops.wire_nav_btn(chip, to).build(k).shrink().min_w(0.0);
+            let chip = if compact { chip.px(5.0) } else { chip };`,
     ],
     [
       "let crumbs = breadcrumbs(&b.root, &o.home);",
@@ -408,6 +466,28 @@ $&`,
         if o.local_zip() && crumbs.get(1).is_some_and(|(label, _)| label == "~") {
             crumbs.remove(0);
         }`,
+    ],
+    ['let mut nav = row().role("navigation")', 'let mut nav = row().w_full().min_w(0.0).role("navigation")'],
+    [
+      `let crumb = ops.wire_nav_btn(button(label, ButtonVariant::Ghost).help(path.clone()), path);
+            nav = nav.child(crumb.build(k).focus_default(p));`,
+      `let entry = button(label.clone(), ButtonVariant::Ghost).help(path.clone())
+                .label_with(move |font, color| text(label).font(font).color(color).truncate().shrink().min_w(0.0));
+            let entry = ops.wire_nav_btn(entry, path).build(k).focus_default(p).shrink().min_w(0.0);
+            nav = nav.child(if compact { entry.px(4.0) } else { entry });`,
+    ],
+    [".child(selection_label(o, p))", ".child(selection_label(o, p, compact))"],
+    ["fn selection_label(o: &Open, p: &Pal)", "fn selection_label(o: &Open, p: &Pal, compact: bool)"],
+    // The footer can fit just one name at 360 pt. Keep the full path in the input and tooltip.
+    [
+      "let selection = picked.as_deref().map(|r| super::shorten(r, &o.home)).unwrap_or_default();",
+      `let selection = picked.as_deref().map(|path| {
+        if compact && path != o.home && super::parent_of(path) != o.home {
+            let name = opencode_kit::path::basename(path);
+            if !name.is_empty() { return name.to_owned(); }
+        }
+        super::shorten(path, &o.home)
+    }).unwrap_or_default();`,
     ],
     [
       'let path = row().key("directory-picker-path").w_full().gap(8.0).center_y().child(input);',
@@ -466,7 +546,26 @@ $&`,
             sr.narrow.toggle(&sr.diffs, path, expand);
             sr.narrow.set_wrap(wrap);
             sr.stamp += 1;
-        }`,
+        }
+        if narrow { crate::mobile::reveal_file(sr, path, wrap, tx); }`,
+    ],
+  ])
+  // The narrow list owns its scroll viewport. Target its actual row key even for an
+  // already expanded file outside the viewport; the desktop viewer has its own keys.
+  patch("features/review/src/mobile/flat.rs", [
+    [
+      "mod plan;",
+      `$&
+
+pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut Tx) {
+    match NarrowMode::for_session(wrap, sr) {
+        NarrowMode::FlatVirtual => {
+            let density = if opencode_ui::style::touch_controls() { "t" } else { "m" };
+            with_row_key(b"nr:h:", &encode_file_key(path), Some(density), |k| tx.scroll_key_to(k, 0.0));
+        }
+        NarrowMode::UnwrappedAccordion => tx.scroll_key_to(format!("narrow-review-item-{path}"), 0.0),
+    }
+}`,
     ],
   ])
   // Keep Desktop's source picker, diff renderer, asynchronous Review jobs and translations.
@@ -504,6 +603,19 @@ $&`,
     ],
   ])
   patch("features/review/src/mobile/mod.rs", [
+    ["mod flat;", "$&\npub(crate) use flat::reveal_file;"],
+    // A ready background summary can contain just `src/` and no file rows. Wait for
+    // the full diff before showing the empty message, and surface a failed read.
+    [
+      `let msg = match () {
+        _ if !sr.load.ready() => t!("plugin.review.loadingChanges"),`,
+      `if let Some(why) = sr.load.failed() {
+        return col().key("narrow-review-error").w_full().px(8.0).py(8.0)
+            .child(text(why.to_owned()).font(UI).color(p.danger).wrap_anywhere());
+    }
+    let msg = match () {
+        _ if sr.needs_full_hydration() => t!("plugin.review.loadingChanges"),`,
+    ],
     [
       "else { empty_state(p, sr) }",
       `else if sr.load.no_git() && sr.mode == crate::ChangeMode::Git {
