@@ -4,6 +4,7 @@ import { delimiter, join } from "node:path"
 import { preserveDocumentOwnership, preserveHiddenKeyboard } from "../scripts/dex"
 import { root } from "../scripts/native"
 import { compiler, kotlin, run, scratch } from "../scripts/tools"
+import { wirePreviewOpen } from "../scripts/web-preview"
 
 function sources(): [string, string, string, string] {
   const native = join(root, "upstream/rune/crates/rune/src/platform/android")
@@ -15,10 +16,20 @@ function sources(): [string, string, string, string] {
   ]
 }
 
+type Inputs = ReturnType<typeof sources>
+const lf = (inputs: Inputs): Inputs => inputs.map((text) => text.replaceAll("\r\n", "\n")) as Inputs
+const crlf = (inputs: Inputs): Inputs => lf(inputs).map((text) => text.replaceAll("\n", "\r\n")) as Inputs
+
 test("the pinned Rune SAF bridge keeps the live descriptor protocol and keyboard workaround", () => {
   const inputs = sources()
-  expect(preserveDocumentOwnership(...inputs)).toBe(inputs[0])
+  const normalized = lf(inputs)
+  expect(preserveDocumentOwnership(...inputs)).toBe(normalized[0])
+  expect(preserveDocumentOwnership(...normalized)).toBe(normalized[0])
+  expect(preserveDocumentOwnership(...crlf(inputs))).toBe(normalized[0])
   const adapted = preserveHiddenKeyboard(preserveDocumentOwnership(...inputs))
+  const preview = wirePreviewOpen(adapted)
+  expect(wirePreviewOpen(preserveHiddenKeyboard(preserveDocumentOwnership(...crlf(inputs))))).toBe(preview)
+  expect(() => wirePreviewOpen(preview)).toThrow("Review RuneView.openUrl")
   expect(adapted).toContain("fun openDocument(uriString: String, mode: String): ParcelFileDescriptor")
   expect(adapted).toContain("return context.applicationContext.contentResolver.openFileDescriptor(uri, mode)")
   expect(adapted).not.toContain("return pfd.detachFd()")
@@ -28,7 +39,7 @@ test("the pinned Rune SAF bridge keeps the live descriptor protocol and keyboard
 })
 
 test("document ownership guard refuses drift in Kotlin, JNI signature, retained reference and close order", () => {
-  const inputs = sources()
+  const inputs = lf(sources())
   const changes: [number, string, string][] = [
     [0, "fun openDocument(uriString: String, mode: String): ParcelFileDescriptor", "fun openDocumentFd(uriString: String, mode: String): Int"],
     [0, "return context.applicationContext.contentResolver.openFileDescriptor(uri, mode)", "return pfd.detachFd()"],
@@ -51,6 +62,7 @@ test("document ownership guard refuses drift in Kotlin, JNI signature, retained 
     changed[index] = changed[index].replace(before, after)
     expect(changed[index]).not.toBe(inputs[index])
     expect(() => { preserveDocumentOwnership(...changed) }).toThrow("Review RuneView.openDocument ownership")
+    expect(() => { preserveDocumentOwnership(...crlf(changed)) }).toThrow("Review RuneView.openDocument ownership")
   }
 })
 

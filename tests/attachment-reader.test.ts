@@ -31,8 +31,8 @@ test("Android document uploads enforce size limits, cancellation and server-spec
     '#[cfg_attr(target_arch = "wasm32", inline(never))]\nfn finish_upload(',
   )
   const errors = fragment(upload, "#[derive(Clone, Debug, PartialEq, Eq)]", "impl Server {")
-  const names = fragment(upload, "fn document_name(name:")
-  const target = fragment(upload, '#[cfg(target_os = "android")]', "let path = format!(").replaceAll(
+  const names = fragment(upload, "fn document_name(name:", '#[cfg(target_os = "android")]\nmod owned_upload {')
+  const target = fragment(upload, '#[cfg(target_os = "android")]\n            let embedded', "let path = format!(").replaceAll(
     "std::env::var(",
     "env(",
   )
@@ -107,6 +107,7 @@ fn resolve(reported: Option<u64>, actual: usize, cancel: bool) -> Result<Resolve
 const EMBEDDED: &str = "http://127.0.0.1:4096";
 struct Server { local: bool, base: String }
 fn message_id() -> &'static str { "id" }
+mod owned_upload { pub const MAX_OWNED_BYTES:u64=20<<20; pub fn reserve(_: &str, _: &str, _: &str) -> Option<()> { unreachable!("no owner requested") } }
 impl Server {
     fn is_local(&self) -> bool { self.local }
     fn target(&self, home: &str, tmp: &str, name: &str) -> Result<String, UploadError> {
@@ -115,6 +116,8 @@ impl Server {
             "HOME" => Ok(home.to_owned()),
             _ => Err(()),
         };
+        let ownership: Option<()> = None;
+        let size=0u64;
         ${target}
         Ok(target)
     }

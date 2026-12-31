@@ -33,15 +33,28 @@ export async function readEndpoint(stdout: ReadableStream<Uint8Array>, onTask?: 
   }
 }
 
+// Test-only validated origin, never an executable path or an arbitrary server URL.
+export function loopbackFixtureOrigin(origin: string) {
+  if (typeof origin !== "string") throw Error("Invalid synthetic loopback fixture origin")
+  const url = new URL(origin)
+  if (url.origin !== origin || url.protocol !== "http:" || url.hostname !== "127.0.0.1" ||
+      !url.port || Number(url.port) < 1024) throw Error("Invalid synthetic loopback fixture origin")
+  return url.origin
+}
+
 // Keep the preview out of the workstation's profile. Read the endpoint from a private pipe.
 export async function launch(
   home: string,
   port = 0,
-  fixture = false,
+  fixture: boolean | { mode: "loopback"; origin: string } = false,
   dataKey?: Uint8Array,
   bundle = service,
   onTask?: (line: string) => void,
 ) {
+  const loopback = typeof fixture === "object" ? (
+    fixture?.mode === "loopback" ? loopbackFixtureOrigin(fixture.origin) : undefined
+  ) : undefined
+  if (typeof fixture !== "boolean" && !loopback) throw Error("Invalid service test fixture")
   mkdirSync(home, { recursive: true })
   const script = join(home, "server.mjs")
   copyFileSync(bundle, script)
@@ -60,12 +73,14 @@ export async function launch(
     OCM_RESUME_SESSIONS: dataKey ? "1" : undefined,
     OCM_TASK_EVENTS: onTask ? "1" : undefined,
     OCM_PORT: String(port),
+    OCM_TEST_LOOPBACK_ORIGIN: loopback,
     XDG_DATA_HOME: join(home, "data"),
     XDG_CONFIG_HOME: join(home, "config"),
     XDG_STATE_HOME: join(home, "state"),
     XDG_CACHE_HOME: join(home, "cache"),
   }
-  const preload = fixture ? ["--preload", join(import.meta.dir, "../tests/provider.fixture.ts")] : []
+  const preload = loopback ? ["--preload", join(import.meta.dir, "../tests/mcp-loopback.fixture.ts")]
+    : fixture ? ["--preload", join(import.meta.dir, "../tests/provider.fixture.ts")] : []
   const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", ...preload, script], {
     cwd: home,
     env,

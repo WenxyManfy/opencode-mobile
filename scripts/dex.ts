@@ -3,6 +3,7 @@ import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirs, run, ensure, work, platform, compiler, d8, kotlin } from "./tools"
 import { android, root } from "./native"
 import { service } from "./bundle"
+import { wirePreviewOpen } from "./web-preview"
 
 // The launch view runs before the native renderer. Compile the same eight outlines directly
 // from the pinned Desktop sources; reject new SVG commands until we can draw them correctly.
@@ -81,6 +82,13 @@ export function preserveHiddenKeyboard(source: string) {
 // owns a duplicate and retains the JNI global reference until after the stream closes.
 // Preserve that upstream protocol, and require review if either side changes.
 export function preserveDocumentOwnership(view: string, host: string, document: string, stream: string) {
+  // Normalize checkout CRLF only, including the exact multiline anchors. Return
+  // the same LF view to the keyboard/preview adapters; never rewrite upstream files.
+  const lf = (source: string) => source.replaceAll("\r\n", "\n")
+  view = lf(view)
+  host = lf(host)
+  document = lf(document)
+  stream = lf(stream)
   const anchors: [string, string][] = [
     [view, `fun openDocument(uriString: String, mode: String): ParcelFileDescriptor {
         val uri = Uri.parse(uriString)
@@ -99,8 +107,8 @@ export function preserveDocumentOwnership(view: string, host: string, document: 
   ]
   // Pin the reviewed SAF/JNI ownership modules in full, not only individual anchors:
   // an extra close on a success path, or a new Drop impl, must also trigger review.
-  // Normalize checkout line endings only; the hashes are of pinned Rune source text.
-  const digest = (source: string) => new Bun.CryptoHasher("sha256").update(source.replaceAll("\r\n", "\n")).digest("hex")
+  // The hashes are of pinned Rune LF source text, normalized only above.
+  const digest = (source: string) => new Bun.CryptoHasher("sha256").update(source).digest("hex")
   const reviewedOwnership =
     digest(document) === "7dd1e23eab518a58f1ec0d9c963d9dd0c358e9312e1f3189852601a8ab912623" &&
     digest(stream) === "2cfc2c7af2d08f327b8f3a6991a32c1d4c74e7a97af5a30b26c787409f23afe9"
@@ -125,7 +133,7 @@ function androidSources() {
     readFileSync(join(nativeDocument, "document.rs"), "utf8"),
     readFileSync(join(nativeDocument, "document_file.rs"), "utf8"),
   )
-  writeFileSync(view, preserveHiddenKeyboard(guarded))
+  writeFileSync(view, wirePreviewOpen(preserveHiddenKeyboard(guarded)))
   writeFileSync(join(sources, "WordmarkPaths.kt"), wordmark())
   const digest = new Bun.CryptoHasher("sha256").update(readFileSync(service)).digest("hex")
   writeFileSync(

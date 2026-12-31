@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.ocmobile.app.preview" android:versionCode="14" android:versionName="0.5.0-preview">
+    package="dev.ocmobile.app.preview" android:versionCode="15" android:versionName="0.5.1-preview">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -31,6 +31,11 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection">
             <meta-data android:name="dev.rune.lib_name" android:value="opencode_mobile" />
         </activity>
+        <!-- Offline WebView only; isolate its Chromium profile from the coding process. -->
+        <activity android:name=".WebPreviewActivity" android:exported="false"
+            android:process=":webpreview" android:excludeFromRecents="true"
+            android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection" />
         <service android:name=".AgentService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Run a user-started coding agent and local build tools to completion; wait for user decisions on project edits." />

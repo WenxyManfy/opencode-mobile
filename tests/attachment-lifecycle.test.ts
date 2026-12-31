@@ -40,7 +40,7 @@ test("Android document event gates precede landing, registration and HTTP, and a
   const send = transfer.slice(transfer.indexOf("async fn send_body"), transfer.indexOf("pub(super) async fn execute_upload"))
   before(send, "if !android_read_gate(stop, control, false) { return Err(UploadError::Aborted); }", "server.upload_tagged")
   expect(send).toContain("android_read_gate(stop, control, n > moved)")
-  expect(send).toContain("let result = server.upload_tagged")
+  expect(send).toContain("let result = server.upload_tagged_owned(tag, directory, name, body, total, &mut sent, &mut ownership.0)")
   const resolve = transfer.slice(transfer.indexOf("async fn resolve_handle_body"), transfer.indexOf("async fn resolve_web_file_body"))
   before(resolve, "let alive = || android_read_gate(stop, control, false)", "handle.read_range")
   expect(resolve).toContain("control: Option<&AndroidReadControl>")
