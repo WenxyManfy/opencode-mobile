@@ -18,6 +18,10 @@ test("Android document uploads enforce size limits, cancellation and server-spec
   const files = new Map<string, string>()
   mobileAttachments((file, change) => files.set(file, change(desktop(file))))
   const source = files.get("features/composer-input/src/attachments/transfer.rs")!
+  const handles = files.get("features/composer-input/src/attachments/handles.rs")!
+  const readsAt = handles.lastIndexOf('#[cfg(target_os = "android")]\npub(super) mod android_reads {')
+  expect(readsAt).toBeGreaterThan(-1)
+  const reads = handles.slice(readsAt).replace('#[cfg(target_os = "android")]\n', "")
   const upload = files.get("crates/opencode-kit/src/client/upload.rs")!
   const limit = fragment(desktop("crates/session-view/src/composer/attachments.rs"), "pub const MAX_BYTES:", ";")
   const reader = fragment(source, "struct SizedDocument {")
@@ -41,6 +45,10 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+pub mod machine { pub type Attempt = u64; }
+mod handles { ${reads} }
+use handles::android_reads::{Control as AndroidReadControl, gate as android_read_gate, DEADLINE};
 ${limit};
 ${errors}
 ${reader}
@@ -60,10 +68,17 @@ struct FileHandle {
     actual: usize,
     offset: usize,
     cancel: Option<Arc<AtomicBool>>,
+    open_delay: Option<(Arc<AtomicBool>, Duration)>,
 }
 impl FileHandle {
     fn size(&self) -> Option<u64> { self.reported }
-    fn reader(&self) -> std::io::Result<Box<dyn Read + Send>> { Ok(Box::new(self.clone())) }
+    fn reader(&self) -> std::io::Result<Box<dyn Read + Send>> {
+        if let Some((started, delay)) = &self.open_delay {
+            started.store(true, Ordering::Release);
+            std::thread::sleep(*delay);
+        }
+        Ok(Box::new(self.clone()))
+    }
     async fn read_range(&self, _: usize, _: usize) -> std::io::Result<Vec<u8>> { unreachable!() }
 }
 impl Read for FileHandle {
@@ -82,8 +97,8 @@ impl Read for FileHandle {
 }
 fn resolve(reported: Option<u64>, actual: usize, cancel: bool) -> Result<ResolvedHandle, UploadError> {
     let stop = Arc::new(AtomicBool::new(false));
-    let handle = FileHandle { reported, actual, offset: 0, cancel: cancel.then(|| stop.clone()) };
-    let future = resolve_handle_body(&handle, "file.txt", true, &stop);
+    let handle = FileHandle { reported, actual, offset: 0, cancel: cancel.then(|| stop.clone()), open_delay: None };
+    let future = resolve_handle_body(&handle, "file.txt", true, &stop, None);
     let Poll::Ready(result) = std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
         else { panic!("unexpected async read") };
     result
@@ -111,6 +126,7 @@ fn main() {
         reader: Box::new(std::io::repeat(42).take(actual as u64)),
         left: reported,
         stop: Arc::new(AtomicBool::new(false)),
+        control: None,
     };
     let copy = |mut doc: SizedDocument| std::io::copy(&mut doc, &mut std::io::sink());
     assert_eq!(copy(doc(LIMIT, LIMIT)).unwrap(), LIMIT as u64);
@@ -133,6 +149,20 @@ fn main() {
             Some(UploadError::failed("desktop.picker.error.sizeLimit")));
         assert_eq!(resolve(reported, 8193, true).err(), Some(UploadError::Aborted));
     }
+
+    // The real Android resolver returns after the idle deadline with no UI timer.
+    // The provider did start and the only stop signal is the worker-side gate.
+    let entered = Arc::new(AtomicBool::new(false));
+    let control = AndroidReadControl::new(Instant::now() - DEADLINE + Duration::from_millis(150));
+    let flag = control.flag();
+    let handle = FileHandle { reported: None, actual: 1, offset: 0, cancel: None,
+        open_delay: Some((entered.clone(), Duration::from_millis(350))) };
+    let future = resolve_handle_body(&handle, "late.txt", true, &flag, Some(&control));
+    let Poll::Ready(late) = std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+        else { panic!("unexpected async provider read") };
+    assert!(entered.load(Ordering::Acquire));
+    assert!(matches!(late, Err(UploadError::Aborted)));
+    assert!(flag.load(Ordering::Acquire));
 
     let home = if cfg!(windows) { "C:/private" } else { "/private" };
     let target = |local, base: &str, home: &str| {

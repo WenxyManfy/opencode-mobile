@@ -31,7 +31,8 @@ ${fragment(service, "    fun receive(", "    private fun notification(")}
     private fun alert(ctx: Context, id: String, signal: String) {}
 }
 ${fragment(service, "class AgentService : Service()")}
-${fragment(launcher, "class MainActivity : Activity()", "class ActivityFactory")}
+${fragment(launcher, "private object ShareDraft", "class ActivityFactory")}
+${fragment(launcher, "class RestartActivity : Activity()", "class DesktopActivity")}
 
 class Process
 class IBinder
@@ -64,7 +65,10 @@ object NotificationManager {
     fun notify(id: Int, notice: Unit) {}
     fun cancel(tag: String, id: Int) {}
 }
+class Resources { val configuration = Configuration() }
+class Configuration { val locales = listOf(java.util.Locale.ENGLISH) }
 open class Context {
+    val resources = Resources()
     val applicationContext get() = this
     fun <T> getSystemService(type: Class<T>) = type.cast(if (type == PowerManager::class.java) PowerManager else NotificationManager)
     companion object { var serviceStarts = 0 }
@@ -83,19 +87,30 @@ open class Service : Context() {
 }
 
 object Uri { fun parse(url: String) = url }
-class Intent(ctx: Context, type: Class<*>) {
+class Intent(ctx: Context, val destination: Class<*>) {
     companion object {
-        const val ACTION_VIEW = "view"
-        const val FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY = 1
-        const val FLAG_ACTIVITY_NO_ANIMATION = 2
+        const val ACTION_VIEW = "android.intent.action.VIEW"
+        const val ACTION_SEND = "android.intent.action.SEND"
+        const val ACTION_SEND_MULTIPLE = "android.intent.action.SEND_MULTIPLE"
+        const val ACTION_MAIN = "android.intent.action.MAIN"
+        const val EXTRA_TEXT = "android.intent.extra.TEXT"
+        const val FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY = 0x00100000
+        const val FLAG_ACTIVITY_NO_ANIMATION = 0x00010000
+        const val FLAG_GRANT_READ_URI_PERMISSION = 1
+        const val FLAG_GRANT_WRITE_URI_PERMISSION = 2
     }
     var flags = 0
     var action: String? = null
+    var type: String? = null
     var data: String? = null
+    var clipData: String? = null
+    val extras = linkedMapOf<String, Any?>()
     val dataString get() = data
     fun addFlags(value: Int) = apply { flags = flags or value }
+    fun putExtra(name: String, value: Any?) = apply { extras[name] = value }
+    fun getCharSequenceExtra(name: String): CharSequence? = extras[name] as? CharSequence
 }
-class DesktopActivity : Context()
+class DesktopActivity : Activity()
 class Bundle
 object Window { const val FEATURE_NO_TITLE = 1 }
 object LaunchWordmark { fun begin(ctx: Context) {} }
@@ -107,6 +122,7 @@ object Core {
     fun start(ctx: Context) = check(ready)
 }
 open class Activity : Context() {
+    var intent: Intent? = Intent(this, Activity::class.java).apply { action = Intent.ACTION_MAIN }
     var isFinishing = false
     val isDestroyed = false
     var opened: Intent? = null
@@ -154,9 +170,185 @@ fun launch(action: String) {
     check(checkNotNull(next.opened).data == null) { "A normal launch reused the previous chat after " + action }
 }
 
+private const val OLD_ROUTE = "ocmobile://session/ses_old"
+private val SHARE_TEXT = "  !example" + 10.toChar() + "Привет  "
+
+fun shareIntent(ctx: Context, text: CharSequence = SHARE_TEXT): Intent =
+    Intent(ctx, MainActivity::class.java).apply {
+        action = Intent.ACTION_SEND
+        type = "text/plain"
+        // Android shares may include ClipData or URI grants. Never forward any of them,
+        // nor any subject, stream, HTML, or unrelated extra.
+        flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        data = "content://fixture/data"
+        clipData = "content://fixture/clip"
+        putExtra(Intent.EXTRA_TEXT, text)
+        putExtra("android.intent.extra.SUBJECT", "fixture subject")
+        putExtra("android.intent.extra.HTML_TEXT", "<b>fixture</b>")
+        putExtra("android.intent.extra.STREAM", "content://fixture/stream")
+        putExtra("unexpected", "fixture")
+    }
+
+fun expectCleanShare(intent: Intent?, destination: Class<*>, value: String, animated: Boolean = false) {
+    val out = checkNotNull(intent)
+    check(out.destination == destination)
+    check(out.action == Intent.ACTION_SEND && out.type == "text/plain")
+    check(out.extras == mapOf(Intent.EXTRA_TEXT to value))
+    check(out.data == null && out.clipData == null)
+    val expectedFlags = if (animated) Intent.FLAG_ACTIVITY_NO_ANIMATION else 0
+    check(out.flags == expectedFlags) { "Share forwarded flags" }
+}
+
+fun expectOrdinary(intent: Intent?, destination: Class<*>, animated: Boolean = true) {
+    val out = checkNotNull(intent)
+    check(out.destination == destination)
+    check(out.action == null && out.type == null && out.data == null && out.clipData == null)
+    check(out.extras.isEmpty())
+    check(out.flags == if (animated) Intent.FLAG_ACTIVITY_NO_ANIMATION else 0)
+}
+
+fun testShare(scenario: String) {
+    Core.ready = true
+    when (scenario) {
+        "share-priority" -> {
+            val first = MainActivity()
+            TaskMonitor.rememberTap(Intent(first, DesktopActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                data = OLD_ROUTE
+            })
+            first.intent = shareIntent(first)
+            first.onCreate(null)
+            expectCleanShare(first.opened, DesktopActivity::class.java, SHARE_TEXT, animated = true)
+            check(first.isFinishing)
+            val next = MainActivity()
+            next.onCreate(null)
+            expectOrdinary(next.opened, DesktopActivity::class.java)
+        }
+        "share-boundaries" -> {
+            fun accepted(text: String) {
+                val activity = MainActivity()
+                activity.intent = shareIntent(activity, text)
+                activity.onCreate(null)
+                expectCleanShare(activity.opened, DesktopActivity::class.java, text, animated = true)
+                check(activity.isFinishing)
+            }
+            fun rejected(make: (MainActivity) -> Intent) {
+                val activity = MainActivity()
+                val before = android.widget.Toast.shown
+                activity.intent = make(activity)
+                activity.onCreate(null)
+                expectOrdinary(activity.opened, DesktopActivity::class.java)
+                check(android.widget.Toast.shown == before + 1)
+            }
+            accepted(SHARE_TEXT)
+            accepted("x".repeat(16 * 1024))
+            accepted("й".repeat(8 * 1024))
+            accepted(("x" + 10.toChar()).repeat(199) + "x")
+            for (bad in listOf("", "   ", "x" + 0.toChar(), "x".repeat(16 * 1024 + 1),
+                "й".repeat(8 * 1024 + 1), ("x" + 10.toChar()).repeat(200))) {
+                rejected { shareIntent(it, bad) }
+            }
+            rejected { shareIntent(it).apply { type = "text/html" } }
+            rejected { shareIntent(it).apply { type = null } }
+            rejected { shareIntent(it).apply { extras.remove(Intent.EXTRA_TEXT) } }
+            rejected { shareIntent(it).apply { putExtra(Intent.EXTRA_TEXT, 42) } }
+            val multiple = MainActivity()
+            multiple.intent = shareIntent(multiple).apply { action = Intent.ACTION_SEND_MULTIPLE }
+            multiple.onCreate(null)
+            expectOrdinary(multiple.opened, DesktopActivity::class.java)
+        }
+        "share-retry" -> {
+            Core.ready = false
+            val first = MainActivity()
+            first.intent = shareIntent(first)
+            first.onCreate(null)
+            check(first.opened == null && !first.isFinishing)
+            // Startup retry uses the previously sanitized launch, not mutable new input.
+            first.intent = shareIntent(first, "later text")
+            Core.ready = true
+            AlertDialog.retry()
+            expectCleanShare(first.opened, DesktopActivity::class.java, SHARE_TEXT, animated = true)
+            check(first.isFinishing)
+            val next = MainActivity()
+            next.onCreate(null)
+            expectOrdinary(next.opened, DesktopActivity::class.java)
+        }
+        "share-abandon" -> {
+            for (action in listOf("close", "cancel")) {
+                Core.ready = false
+                val first = MainActivity()
+                first.intent = shareIntent(first)
+                first.onCreate(null)
+                if (action == "close") AlertDialog.close() else AlertDialog.cancel()
+                check(first.opened == null && first.isFinishing)
+                Core.ready = true
+                val next = MainActivity()
+                next.onCreate(null)
+                expectOrdinary(next.opened, DesktopActivity::class.java)
+            }
+        }
+        "share-restore" -> {
+            val before = android.widget.Toast.shown
+            val restored = MainActivity()
+            TaskMonitor.rememberTap(Intent(restored, DesktopActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                data = OLD_ROUTE
+            })
+            restored.intent = shareIntent(restored)
+            restored.onCreate(Bundle())
+            val notification = checkNotNull(restored.opened)
+            check(notification.destination == DesktopActivity::class.java)
+            check(notification.action == Intent.ACTION_VIEW && notification.data == OLD_ROUTE)
+            check(notification.extras.isEmpty() && notification.clipData == null)
+            val recents = MainActivity()
+            recents.intent = shareIntent(recents).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+            recents.onCreate(null)
+            expectOrdinary(recents.opened, DesktopActivity::class.java)
+            check(android.widget.Toast.shown == before)
+        }
+        "share-restart" -> {
+            val restart = RestartActivity()
+            restart.intent = shareIntent(restart)
+            restart.onCreate(null)
+            expectCleanShare(restart.opened, MainActivity::class.java, SHARE_TEXT)
+            val launcher = MainActivity()
+            launcher.intent = restart.opened
+            launcher.onCreate(null)
+            expectCleanShare(launcher.opened, DesktopActivity::class.java, SHARE_TEXT, animated = true)
+            val restored = RestartActivity()
+            restored.intent = shareIntent(restored)
+            restored.onCreate(Bundle())
+            expectOrdinary(restored.opened, MainActivity::class.java, animated = false)
+            val tap = RestartActivity()
+            tap.intent = Intent(tap, DesktopActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                data = OLD_ROUTE
+            }
+            tap.onCreate(null)
+            expectOrdinary(tap.opened, MainActivity::class.java, animated = false)
+            val notificationLauncher = MainActivity()
+            notificationLauncher.intent = tap.opened
+            notificationLauncher.onCreate(null)
+            check(notificationLauncher.opened?.data == OLD_ROUTE)
+        }
+        "public-view-isolation" -> {
+            val activity = MainActivity()
+            activity.intent = Intent(activity, MainActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                data = OLD_ROUTE
+                putExtra(Intent.EXTRA_TEXT, SHARE_TEXT)
+            }
+            activity.onCreate(null)
+            expectOrdinary(activity.opened, DesktopActivity::class.java)
+        }
+        else -> error(scenario)
+    }
+}
+
 fun main(args: Array<String>) {
     val scenario = args.single()
     if (scenario in listOf("close", "cancel", "retry")) return launch(scenario)
+    if (scenario.startsWith("share-") || scenario == "public-view-isolation") return testShare(scenario)
     val proc = Process()
     val desktop = DesktopActivity()
     val service = AgentService()
@@ -261,9 +453,22 @@ fun main(args: Array<String>) {
     }
 }`,
   )
+  // Preserve the production qualified name; only Android's presentation is a stand-in.
+  writeFileSync(join(dir, "Toast.kt"), `
+package android.widget
+import Context
+class Toast private constructor() {
+    companion object {
+        const val LENGTH_LONG = 1
+        var shown = 0
+        fun makeText(context: Context, text: CharSequence, duration: Int) = Toast()
+    }
+    fun show() { shown++ }
+}
+`)
   run([
     "java", "-cp", join(compiler, "*"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
-    "-no-stdlib", "-no-reflect", "-jvm-target", "17", "-classpath", stdlib, "Probe.kt", "-d", "probe.jar",
+    "-no-stdlib", "-no-reflect", "-jvm-target", "17", "-classpath", stdlib, "Probe.kt", "Toast.kt", "-d", "probe.jar",
   ], dir)
 }, 60000)
 
@@ -273,6 +478,14 @@ afterAll(() => {
 
 for (const scenario of ["release", "bounded", "handoff", "concurrent", "report", "parked", "background-report", "close", "cancel", "retry"]) {
   test(`Android task lifecycle: ${scenario}`, () => {
+    expect(run(["java", "-cp", ["probe.jar", stdlib].join(delimiter), "ProbeKt", scenario], dir)).toBe("")
+  })
+}
+for (const scenario of [
+  "share-priority", "share-boundaries", "share-retry", "share-abandon", "share-restore",
+  "share-restart", "public-view-isolation",
+]) {
+  test(`Android Share launcher: ${scenario}`, () => {
     expect(run(["java", "-cp", ["probe.jar", stdlib].join(delimiter), "ProbeKt", scenario], dir)).toBe("")
   })
 }

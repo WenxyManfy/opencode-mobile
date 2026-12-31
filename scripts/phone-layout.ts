@@ -44,7 +44,7 @@ export function phoneLayout(adapt: Adapt) {
   // Closing the last permission dock can precede a tool's OpenPanel by a frame.
   // Don't refocus the hidden prompt on touch; keep keyboard-driven focus return.
   patch("crates/session-view/src/dock/ops.rs", [
-    ["if s.dock_refocus() {", "if s.dock_refocus() && (!crate::style::narrow() || tx.by_keys()) {"],
+    ["if s.dock_refocus() && focus_left_in_dock(tx) {", "if s.dock_refocus() && focus_left_in_dock(tx) && (!crate::style::narrow() || tx.by_keys()) {"],
   ])
   // The phone needn't reserve a whole extra row for absent activity pills.
   // Keep the normal bottom fade and Desktop's clearance when pills are present.
@@ -194,21 +194,19 @@ export function phoneLayout(adapt: Adapt) {
     [
       "if let Some((o, sub)) = inner::first_standard_sub(shown.menu, shown.subs) {",
       `$&
-            let phone = s.max_width().is_some_and(|w| w < 512.0);
-            let anchor = if phone { "popup-menu".to_owned() } else { row_key(&sub.id) };`,
+            let phone = s.max_width().is_some_and(|w| w < 512.0);`,
     ],
     [
-      /&row_key\(&sub.id\),\s*Side::Right,\s*Align::Start,\s*0\.0,/,
-      `&anchor,
-                if phone { Side::Bottom } else { Side::Right },
-                Align::Start,
-                0.0,`,
+      "popover::place(s.knobs(), surface, anchor, Side::Right, Align::Start, 0.0)",
+      `popover::place(s.knobs(), surface,
+                    if phone { "popup-menu" } else { anchor },
+                    if phone { Side::Bottom } else { Side::Right }, Align::Start, 0.0)`,
     ],
   ])
   patch("crates/opencode-ui/src/popup/standard.rs", [
     [
-      /\.label\(title.to_owned\(\)\)\s*\.h\(ROW_H\)/,
-      ".label(title.to_owned())\n        .min_h(ROW_H).py(4.0)",
+      /\.label\(title\)\s*\.h\(ROW_H\)/,
+      ".label(title)\n        .min_h(ROW_H).py(4.0)",
     ],
     ["p.standard.weak }).grow(1.0)", "$&.shrink().min_w(0.0).wrap()"],
   ])
@@ -263,7 +261,7 @@ export function phoneLayout(adapt: Adapt) {
   ])
   // Only elide the visible names, not the menu button's accessible label.
   const fitName = (value: string, key: string): [string, string] => {
-    const label = `text(${value}.to_owned()).key("location-${key}").font(LABEL).color(ink).group_color(p.text)`
+    const label = `text(${value}).key("location-${key}").font(LABEL).color(ink).group_color(p.text)`
     return [`${label}.single_line()`, `fit_name(${label})`]
   }
   patch("apps/desktop/src/shell/view/location.rs", [
@@ -292,7 +290,7 @@ export function phoneLayout(adapt: Adapt) {
             .child(home_button(p, home).size(32.0, 30.0))
             .child(search_button(p, s.search_label()).size(32.0, 30.0))
             .child(automations_button(p, *s.route == Route::Automations && !s.settings_open()).size(32.0, 30.0));
-        bar = bar.leading(nav).trailing(new_button(p).size(32.0, 30.0));
+        let bar = bar.leading(nav).trailing(new_button(p).size(32.0, 30.0));
         let trigger = narrow_tabs_trigger(s, p).fill(p.layer2);`,
     ],
     ["bar.trailing_padding(if items.is_some() { 8.0 } else { 8.0 + 6.0 })", "bar.trailing_padding(6.0)"],
@@ -523,9 +521,26 @@ $&`,
     } catch (_e) {}
     if (retry) return tryServerGet(env, path, timeout);`,
     ],
-    ["/context/usage`, 8);", "/context/usage`, 20, true);"],
+    // 2.7 coalesces usage requests per session. Keep the retry inside its in-flight job.
+    [
+      'const res = await env.Server.RequestAsync("GET", `/api/experimental/session/${sid}/context/usage`, null, { timeout: 8 });',
+      `const request = () => env.Server.RequestAsync("GET", \`/api/experimental/session/\${sid}/context/usage\`, null, { timeout: 20 });
+            let res;
+            try { res = await request(); } catch (_e) {}
+            if (!res || (!res.ok && (!(res.status > 0) || res.status >= 500 && res.status !== 501))) {
+                res = await request();
+            }`,
+    ],
     ["/context/raw?includePrompt=true`, 8);", "/context/raw?includePrompt=true`, 20);"],
     ["reason: UPGRADE_SERVER_ERR, prev", 'reason: "rawModal.error.requestFailed", prev'],
+    [
+      'const failed = env.I18n.T("rawModal.error.requestFailed");\n                commit({ kind: "error", key, reason: res && res.error ? `${failed} ${res.error}` : failed, prev }, false);',
+      'commit({ kind: "error", key, reason: "rawModal.error.requestFailed", prev }, false);',
+    ],
+    [
+      'commit({ kind: "error", key, reason: String(e), prev }, false);',
+      'commit({ kind: "error", key, reason: "rawModal.error.requestFailed", prev }, false);',
+    ],
     [
       "return { ok: false, error: UPGRADE_SERVER_ERR };",
       'return { ok: false, error: "rawModal.error.requestFailed" };',
@@ -771,16 +786,16 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
   patch("features/review/src/lib.rs", [
     ["pub trait ReviewHost: opencode_kernel::AppEnv {", "$&\n    fn narrow_review(&self) -> bool;"],
     ["pub mod mobile;", `$&\npub mod android_git {\n${view("git")}\n}`],
-    ["pub struct ReviewPane {", "$&\n    pub git_init: android_git::State,"],
-    ["sessions: HashMap::new(), empty_diffs:", "git_init: android_git::State::Ready, $&"],
-    ["pub enum ReviewJob {", "$&\n    CreateGit { session_id: String, base: String, dir: String },"],
+    ["pub struct ReviewPane {", "$&\n    pub git_init: android_git::State,\n    pub git_history: android_git::History,"],
+    ["sessions: HashMap::new(), empty_diffs:", "git_init: android_git::State::Ready, git_history: android_git::History::default(), $&"],
+    ["pub enum ReviewJob {", "$&\n    CreateGit { session_id: String, base: String, dir: String },\n    ReadGitHistory { session_id: String, base: String, dir: String, generation: u64 },"],
     [
       "pub enum ReviewReply {",
-      "$&\n    CreatedGit { session_id: String, base: String, dir: String, result: Option<Result<(), WireError>> },",
+      "$&\n    CreatedGit { session_id: String, base: String, dir: String, result: Option<Result<(), WireError>> },\n    GitHistory { session_id: String, base: String, dir: String, generation: u64, result: Result<Vec<android_git::Commit>, android_git::HistoryError> },",
     ],
     [
       "Self::FolderLoaded { session_id, server_base, path, mode, generation, result } => f",
-      'Self::CreatedGit { .. } => f.write_str("CreatedGit"),\n            $&',
+      'Self::CreatedGit { .. } => f.write_str("CreatedGit"),\n            Self::GitHistory { .. } => f.write_str("GitHistory"),\n            $&',
     ],
   ])
   patch("features/review/src/engine.rs", [
@@ -791,6 +806,10 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
             if server.base != base { return ReviewReply::CreatedGit { session_id, base, dir, result: None } }
             let result = server.android_init_git(&opencode_search::query::percent_encode(&dir)).await;
             ReviewReply::CreatedGit { session_id, base, dir, result: Some(result) }
+        }
+        ReviewJob::ReadGitHistory { session_id, base, dir, generation } => {
+            let result = crate::android_git::read_history(server, &base, &dir);
+            ReviewReply::GitHistory { session_id, base, dir, generation, result }
         }`,
     ],
     [
@@ -798,11 +817,31 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
       `$&
         ReviewReply::CreatedGit { session_id, base, dir, result } => {
             crate::android_git::completed(host, &session_id, base, dir, result, tx);
+        }
+        ReviewReply::GitHistory { session_id, base, dir, generation, result } => {
+            crate::android_git::history_completed(host, &session_id, &base, &dir, generation, result, tx);
         }`,
     ],
   ])
   patch("features/review/src/mobile/mod.rs", [
     ["mod flat;", "$&\npub(crate) use flat::reveal_file;"],
+    // History is its own bounded view; avoid building the virtual diff list (and its diff-only controls) while it is open.
+    [
+      "let (adds, dels) = sr.totals();",
+      `if let Some(history) = crate::android_git::history_panel(s, p, id)
+        && let Some(back) = crate::android_git::history_button(s, p, id) {
+        return view_frame(p, col().w_full().child(back), history);
+    }
+    $&`,
+    ],
+    [
+      "view_frame(p, head, body)",
+      `if let Some(history_button) = crate::android_git::history_button(s, p, id) {
+        view_frame(p, col().w_full().child(head).child(history_button), body)
+    } else {
+        $&
+    }`,
+    ],
     // Give the totals a real gap on both sides. Shrink the labels, not the
     // counters or touch targets, when a large diff needs more digits.
     ['.key("narrow-review-header")', "$&\n        .gap(6.0)"],
@@ -857,7 +896,7 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
   patch("apps/desktop/src/plugin_host/native/diff/versions.rs", [
     [
       /(pub\(crate\) fn (?:narrow|view)_version_impl\(app: &App, session: &str\) -> u64 \{\s*let mut h = std::hash::DefaultHasher::new\(\);)/g,
-      "$&\n    app.kernel.slots.get(&crate::review::REVIEW).git_init.hash(&mut h);",
+      "$&\n    app.kernel.slots.get(&crate::review::REVIEW).git_init.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_history.hash(&mut h);",
     ],
   ])
   patch("features/plugin-boot/src/later.rs", [
@@ -888,7 +927,7 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
   ])
   patch("features/narrow/src/sheet.rs", [
     ["Cx, Drag, El, Phase, Tx", "Cx, El, Tx"],
-    [/\/\/\/ Corvu's bottom drawer[^]*?(?=fn dismiss_tabs_dyn)/, ""],
+    ["pub(crate) use opencode_ui::sheet::Pull;\n\n", ""],
     [/fn drag_sheet\([^]*/, view("popovers") + "\n"],
   ])
   // Home and Automations are routes without a selected tab. Keep the current
@@ -1018,10 +1057,10 @@ $&`,
   // draft readable while picking an agent or model. Keep the project trigger.
   patch("crates/opencode-pickers/src/view.rs", [
     [
-      "pop::place(knobs, menu, kind.key(), Side::Top, Align::Start, 6.0)",
-      `let anchor = if kind != Kind::Project && opencode_ui::style::narrow() && rune::memo::layout_size("composer").is_some() {
+      "pop::place(knobs, menu, anchor, Side::Top, Align::Start, 6.0)",
+      `let anchor = if matches!(anchor, "agent" | "model" | "effort" | "speed") && opencode_ui::style::narrow() && rune::memo::layout_size("composer").is_some() {
         "composer"
-    } else { kind.key() };
+    } else { anchor };
     pop::place(knobs, menu, anchor, Side::Top, Align::Start, 6.0)`,
     ],
   ])
@@ -1039,10 +1078,11 @@ $&`,
     ],
     ["LIST_MAX_H.min(win_h * 0.5).max(120.0)", "LIST_MAX_H.min(win_h * 0.54).max(64.0)"],
     [
-      "let anchored = pop::place_pinned(ops.knobs(), surface, Kind::Model.key(), ops.presets_side(), Align::Start, 6.0)",
-      `let anchor = if opencode_ui::style::narrow() && rune::memo::layout_size("composer").is_some() {
+      "let anchored = pop::place_pinned(ops.knobs(), surface, &ops.anchor(), ops.presets_side(), Align::Start, 6.0)",
+      `let trigger = ops.anchor();
+    let anchor = if trigger.as_ref() == Kind::Model.key() && opencode_ui::style::narrow() && rune::memo::layout_size("composer").is_some() {
         "composer"
-    } else { Kind::Model.key() };
+    } else { trigger.as_ref() };
     let anchored = pop::place_pinned(ops.knobs(), surface, anchor, ops.presets_side(), Align::Start, 6.0)`,
     ],
     [

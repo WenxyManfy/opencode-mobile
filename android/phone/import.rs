@@ -70,10 +70,10 @@ fn finish(s: &mut App, token: &Arc<()>, result: Result<Option<PathBuf>, Error>, 
         Ok(Some(path)) if current => {
             remote_picker::navigate(s, path.to_string_lossy().into_owned(), tx)
         }
-        Ok(Some(path)) => ProjectsHost::toast_say(s, "ZIP", &path.to_string_lossy()),
+        Ok(Some(path)) => crate::status_toast::say(s, "ZIP", path.to_string_lossy().into_owned()),
         Ok(None) => {}
         Err(_) if current => {} // The picker owns this error until retry, navigation or dismissal.
-        Err(error) => ProjectsHost::toast_say(s, "ZIP", message(&error)),
+        Err(error) => crate::status_toast::say(s, "ZIP", message(&error)),
     }
     tx.instant();
 }

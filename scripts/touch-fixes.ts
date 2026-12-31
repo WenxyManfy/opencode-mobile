@@ -54,9 +54,10 @@ export function touchFixes(adapt: Adapt): Adapt {
             return vec![clause("pending-patch", None, t!("ui.tool.patch").to_owned())];
         }`,
     ],
+    ["let edit = (!files.is_empty()).then(edit_clauses);", "let edit = (pending_edit || !files.is_empty()).then(edit_clauses);"],
     [
-      'if !files.is_empty() {\n        cars.push(car("edit", mode_verb(Mode::Edit),',
-      'if pending_edit || !files.is_empty() {\n        cars.push(car("edit", &verb,',
+      'cars.push(car("edit", mode_verb(Mode::Edit), Vec::new(), clauses));',
+      'cars.push(car("edit", if pending_edit { &verb } else { mode_verb(Mode::Edit) }, Vec::new(), clauses));',
     ],
     ["Some(Activity { verb: mode_verb(mode).to_owned(),", "Some(Activity { verb,"],
   ])
@@ -142,9 +143,9 @@ fn active_for(host: &dyn TerminalSurfaceHost, target: Option<(&str, &str)>) -> b
           `$&
     let anchor = if placed.anchor == "perm-options" && s.max_width().is_some_and(|w| w < 512.0) {
         "permission-card"
-    } else { placed.anchor.as_str() };`,
+    } else { placed.anchor };`,
         ],
-        ["menu,\n        &placed.anchor,", "menu,\n        anchor,"],
+        ["menu,\n        placed.anchor,", "menu,\n        anchor,"],
       ]),
     )
   }

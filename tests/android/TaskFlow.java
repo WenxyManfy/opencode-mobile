@@ -1,13 +1,17 @@
 package dev.ocmobile.taskcheck;
 
+import android.Manifest;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.ActivityOptions;
 import android.app.Instrumentation;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.UiAutomation;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,10 +21,12 @@ import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 import android.system.Os;
 import android.util.Base64;
+import android.view.accessibility.AccessibilityNodeInfo;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.function.Supplier;
 import org.json.JSONObject;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
@@ -29,10 +35,15 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 public final class TaskFlow extends Instrumentation {
     private static final String PKG = "dev.ocmobile.taskcheck";
     private static final String MAIN = "dev.ocmobile.app.preview.";
+    private static final String SYSTEM_UI = "com.android.systemui";
+    private static final long UI_TIMEOUT = 150_000;
     private Context app;
     private String fixture;
     private String stage = "boot";
     private volatile boolean paused;
+    private boolean shade;
+    private int shadeFlags = -1;
+    private int shadeTaps;
     private final Bundle report = new Bundle();
 
     private static void check(boolean condition) {
@@ -42,6 +53,7 @@ public final class TaskFlow extends Instrumentation {
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
         fixture = args.getString("fixture");
+        shade = "true".equals(args.getString("shade"));
         start();
     }
 
@@ -133,13 +145,158 @@ public final class TaskFlow extends Instrumentation {
         throw new IllegalStateException();
     }
 
-    private void open(Notification notification) throws Exception {
+    // The full-image mode must use the actual system permission dialog and shade.
+    // These are synthetic notices from the disposable probe, not the user's app.
+    private void initShade() {
+        check(app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_DENIED);
+        check(!app.getSystemService(NotificationManager.class).areNotificationsEnabled());
+        UiAutomation ui = getUiAutomation();
+        AccessibilityServiceInfo info = ui.getServiceInfo();
+        check(info != null);
+        shadeFlags = info.flags;
+        info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+        ui.setServiceInfo(info);
+    }
+
+    private static boolean owned(AccessibilityNodeInfo node, String owner) {
+        return node != null && owner.contentEquals(String.valueOf(node.getPackageName()));
+    }
+
+    private static boolean clickable(AccessibilityNodeInfo node) {
+        return node.isVisibleToUser() && node.isEnabled() && node.isClickable();
+    }
+
+    private AccessibilityNodeInfo waitNode(Supplier<AccessibilityNodeInfo> find) {
+        long end = SystemClock.elapsedRealtime() + UI_TIMEOUT;
+        while (SystemClock.elapsedRealtime() < end) {
+            AccessibilityNodeInfo node = find.get();
+            if (node != null) return node;
+            SystemClock.sleep(350);
+        }
+        throw new IllegalStateException();
+    }
+
+    private AccessibilityNodeInfo permissionAllow() {
+        AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
+        if (root == null) return null;
+        String owner = String.valueOf(root.getPackageName());
+        if (!owner.equals("com.android.permissioncontroller") &&
+            !owner.equals("com.google.android.permissioncontroller")) return null;
+        // Match the disposable probe label as well as the framework view ID;
+        // never grant an unrelated dialog or click a button by translated text.
+        boolean probe = false;
+        for (AccessibilityNodeInfo node: root.findAccessibilityNodeInfosByViewId(owner + ":id/permission_message")) {
+            if (owned(node, owner) && node.isVisibleToUser() && node.getText() != null &&
+                node.getText().toString().contains("Task check")) probe = true;
+        }
+        if (!probe) return null;
+        String view = owner + ":id/permission_allow_button";
+        AccessibilityNodeInfo result = null;
+        for (AccessibilityNodeInfo node: root.findAccessibilityNodeInfosByViewId(view)) {
+            if (!owned(node, owner) || !view.equals(node.getViewIdResourceName()) || !clickable(node)) continue;
+            check(result == null || result.equals(node));
+            result = node;
+        }
+        return result;
+    }
+
+    private void grantNotificationPrompt() throws Exception {
+        check(app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_DENIED);
+        waitNode(this::permissionAllow);
+        call("fixture/notification-prompt", "{}");
+        // Reacquire the actual dialog after the host screenshot; do not tap
+        // stale coordinates or fall back to pm grant.
+        AccessibilityNodeInfo allow = waitNode(this::permissionAllow);
+        check(allow.performAction(AccessibilityNodeInfo.ACTION_CLICK));
+        long end = SystemClock.elapsedRealtime() + UI_TIMEOUT;
+        while (app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED ||
+               !app.getSystemService(NotificationManager.class).areNotificationsEnabled() || paused) {
+            check(SystemClock.elapsedRealtime() < end);
+            SystemClock.sleep(350);
+        }
+        report.putString("permission", "grantedViaPrompt");
+        call("fixture/notification-granted", "{}");
+    }
+
+    private void statusbar(String action) throws Exception {
+        try (var in = new ParcelFileDescriptor.AutoCloseInputStream(getUiAutomation().executeShellCommand(
+            "cmd statusbar " + action))) {
+            in.readAllBytes();
+        }
+    }
+
+    private AccessibilityNodeInfo notificationRow(String text) {
+        AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
+        if (!owned(root, SYSTEM_UI)) return null;
+        AccessibilityNodeInfo result = null;
+        for (AccessibilityNodeInfo node: root.findAccessibilityNodeInfosByText(text)) {
+            if (!owned(node, SYSTEM_UI) || !node.isVisibleToUser() || node.getText() == null ||
+                !text.contentEquals(node.getText())) continue;
+            // SystemUI's text may not be clickable itself. Click only its
+            // nearest visible clickable ancestor, never a generic shade button.
+            AccessibilityNodeInfo row = node;
+            for (int depth = 0; depth < 8 && owned(row, SYSTEM_UI); depth++, row = row.getParent()) {
+                if (!clickable(row)) continue;
+                check(result == null || result.equals(row));
+                result = row;
+                break;
+            }
+        }
+        return result;
+    }
+
+    private void openFromShade(Notification notification, String capture) throws Exception {
+        CharSequence value = notification.extras.getCharSequence(Notification.EXTRA_TEXT);
+        check(value != null && value.length() > 0);
+        String text = value.toString();
+        int matching = 0;
+        for (StatusBarNotification entry: app.getSystemService(NotificationManager.class).getActiveNotifications()) {
+            if (text.contentEquals(String.valueOf(entry.getNotification().extras.getCharSequence(Notification.EXTRA_TEXT))))
+                matching++;
+        }
+        check(matching == 1);
+        statusbar("expand-notifications");
+        waitNode(() -> notificationRow(text));
+        call("fixture/" + capture, "{}");
+        AccessibilityNodeInfo row = waitNode(() -> notificationRow(text));
+        check(row.performAction(AccessibilityNodeInfo.ACTION_CLICK));
+        // A successful accessibility action has to dismiss SystemUI and return
+        // to the probe before recording the tap; the host checks the resumed
+        // DesktopActivity and saves the separate post-tap screenshot.
+        long end = SystemClock.elapsedRealtime() + UI_TIMEOUT;
+        while (paused || !owned(getUiAutomation().getRootInActiveWindow(), PKG)) {
+            check(SystemClock.elapsedRealtime() < end);
+            SystemClock.sleep(350);
+        }
+        shadeTaps++;
+    }
+
+    private void cleanupShade() throws Exception {
+        try {
+            statusbar("collapse");
+        } finally {
+            if (shadeFlags >= 0) {
+                UiAutomation ui = getUiAutomation();
+                AccessibilityServiceInfo info = ui.getServiceInfo();
+                check(info != null);
+                info.flags = shadeFlags;
+                ui.setServiceInfo(info);
+                shadeFlags = -1;
+            }
+        }
+    }
+
+    private void open(Notification notification, String capture) throws Exception {
         PendingIntent tap = notification.contentIntent;
         check(tap.isImmutable());
-        ActivityOptions options = ActivityOptions.makeBasic();
-        if (Build.VERSION.SDK_INT >= 34) options.setPendingIntentBackgroundActivityStartMode(
-            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
-        tap.send(app, 0, null, null, null, null, options.toBundle());
+        if (shade) {
+            openFromShade(notification, capture);
+        } else {
+            ActivityOptions options = ActivityOptions.makeBasic();
+            if (Build.VERSION.SDK_INT >= 34) options.setPendingIntentBackgroundActivityStartMode(
+                ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+            tap.send(app, 0, null, null, null, null, options.toBundle());
+        }
         waitForIdleSync();
         // The native SurfaceView renders after Android's main queue is idle. Allow the
         // mobile workspace to fetch and draw the target before the host takes its PNG.
@@ -153,6 +310,11 @@ public final class TaskFlow extends Instrumentation {
             check(PKG.equals(app.getPackageName()) && Build.VERSION.SDK_INT >= 34);
             check("ranchu".equals(Build.HARDWARE) || "goldfish".equals(Build.HARDWARE));
             check(fixture.matches("http://127\\.0\\.0\\.1:[0-9]{4,5}"));
+            if (shade) {
+                stage = "shade-init";
+                initShade();
+                stage = "boot";
+            }
             Path home = app.getFilesDir().toPath();
             check(!Files.exists(home.resolve("sessions.sqlite")));
             Files.createDirectories(home.resolve("config"));
@@ -180,6 +342,11 @@ public final class TaskFlow extends Instrumentation {
                 .getJSONObject("data").getString("id");
             check(!other.equals(id) && other.matches("ses_[A-Za-z0-9_-]+"));
             call("session/" + other + "/prompt", "{\"text\":\"Control message\"}");
+            if (shade) {
+                stage = "notification-permission";
+                grantNotificationPrompt();
+                stage = "control";
+            }
             call("experimental/session/" + other + "/wait", "{}");
             showOther(other, "control");
             stage = "foreground";
@@ -196,11 +363,11 @@ public final class TaskFlow extends Instrumentation {
             Notification request = awaitNotice(51, id, true);
             check(!Files.exists(dir.resolve("task-note.txt")));
             checkPower(false);
-            report.putString("permission", "whileAsleep");
+            report.putString(shade ? "agentPermission" : "permission", "whileAsleep");
             screen(true);
             asleep = false;
             stage = "tap";
-            open(request);
+            open(request, "shade-request");
             call("fixture/tap", "{}");
             String permission = new JSONObject(call(route + "/permission", null)).getJSONArray("data").getJSONObject(0).getString("id");
             check(permission.matches("per_[A-Za-z0-9_-]+"));
@@ -225,13 +392,20 @@ public final class TaskFlow extends Instrumentation {
             screen(true);
             asleep = false;
             stage = "return";
-            open(finished);
+            open(finished, "shade-result");
             call("fixture/return", "{}");
             check(!window.isDestroyed());
             report.putString("activity", "retained");
+            if (shade) {
+                check(shadeTaps == 2);
+                cleanupShade();
+                report.putString("shade", "actualTap");
+                report.putInt("shadeTaps", shadeTaps);
+            }
             finish(-1, report);
         } catch (Throwable problem) {
             if (asleep) try { screen(true); } catch (Throwable ignored) { }
+            if (shade) try { cleanupShade(); } catch (Throwable ignored) { }
             report.putString("stage", stage);
             report.putString("errorType", problem.getClass().getSimpleName());
             for (StackTraceElement line: problem.getStackTrace()) if (getClass().getName().equals(line.getClassName())) {

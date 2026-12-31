@@ -6,11 +6,13 @@ const entries = ["android/", "scripts/", ".build/", ...files]
 
 // A small, valid ZIP of empty files. Build local and central records independently
 // to exercise duplicate/ambiguous names without invoking a tool or writing a file.
-function archive(names: readonly string[], localNames = names) {
+function archive(names: readonly string[], localNames = names, orphan?: string) {
   const encoder = new TextEncoder()
   const central = names.map((name) => encoder.encode(name))
   const local = localNames.map((name) => encoder.encode(name))
-  const directory = local.reduce((size, name) => size + 30 + name.length, 0)
+  const hidden = orphan === undefined ? undefined : encoder.encode(orphan)
+  const directory = local.reduce((size, name) => size + 30 + name.length, 0) +
+    (hidden === undefined ? 0 : 30 + hidden.length)
   const directorySize = central.reduce((size, name) => size + 46 + name.length, 0)
   const bytes = new ArrayBuffer(directory + directorySize + 22)
   const zip = new DataView(bytes)
@@ -32,6 +34,13 @@ function archive(names: readonly string[], localNames = names) {
     body.set(name, b + 46)
     a += 30 + localName.length
     b += 46 + name.length
+  }
+  if (hidden) {
+    // No corresponding central entry: the normal ZIP listing stays unchanged.
+    zip.setUint32(a, 0x04034b50, true)
+    zip.setUint16(a + 4, 20, true)
+    zip.setUint16(a + 26, hidden.length, true)
+    body.set(hidden, a + 30)
   }
   zip.setUint32(b, 0x06054b50, true)
   zip.setUint16(b + 8, names.length, true)
@@ -55,6 +64,29 @@ test("source kit rejects missing, additional or duplicate archive entries", () =
     expect(() => check([...entries, name])).toThrow()
   }
   expect(() => checkGitSourceEntries(entries, [...files, "README.txt"])).toThrow()
+})
+
+test("source kit rejects an unlisted local file record before the central directory", () => {
+  expect(() => checkGitSourceEntries(gitSourceEntryNames(archive(entries, entries, "orphan.txt")), files)).toThrow()
+})
+
+test("source kit rejects descriptors, inconsistent lengths, encryption and duplicate offsets", () => {
+  const change = (mutate: (view: DataView, central: number) => void) => {
+    const bytes = archive(entries)
+    const view = new DataView(bytes)
+    const central = view.getUint32(bytes.byteLength - 6, true)
+    mutate(view, central)
+    expect(() => gitSourceEntryNames(bytes)).toThrow()
+  }
+  change((view, central) => view.setUint16(central + 8, 8, true))
+  change((view, central) => view.setUint16(central + 8, 1, true))
+  change((view, central) => view.setUint32(central + 20, 1, true))
+  change((view, central) => view.setUint32(central + 24, 0xffffffff, true))
+  change((view) => view.setUint32(18, 1, true))
+  change((view, central) => {
+    const second = central + 46 + view.getUint16(central + 28, true)
+    view.setUint32(second + 42, 0, true)
+  })
 })
 
 test("source kit rejects filename aliases, control characters and conflicting ZIP headers", () => {

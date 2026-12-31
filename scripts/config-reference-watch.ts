@@ -3,8 +3,8 @@
 export function configReferenceWatch(source: string) {
   const load =
     "const globalSupplementary = sources.global ? yield* loadDirectory(sources.global, references).pipe(Effect.orDie) : [];"
-  const state = "sources: effective,\n      isInput: yield* inputs2(effective, references)"
-  const plan = "const plan = plan3(sources);"
+  const state = "sources: effective,\n      targets,\n      isInput: inputs2(effective, references, targets)"
+  const plan = "const plan = plan3(sources, targets);"
   const names = source.match(
     /Effect\.forEach\((\w+), \(file\) => loadFile\(path\.join\(directory, file\), references\)\)/,
   )?.[1]

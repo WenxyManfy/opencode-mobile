@@ -101,7 +101,7 @@ test("the narrow location trigger keeps both ends of project and worktree names 
   const location = phoneSource("apps/desktop/src/shell/view/location.rs")
   expect(location.match(/fit_name\(text\(.*?\.key\("location-(?:project|worktree)"\)/g) ?? []).toHaveLength(2)
   expect(location).toContain("if s.narrow() { label.truncate_middle() } else { label.single_line() }")
-  expect(location).toContain(".label(label.clone())")
+  expect(location).toContain(".label(label.into_owned())")
   expect(location).toContain(".menu_button(TRIGGER,")
 })
 
@@ -115,6 +115,38 @@ test("the Android session tabs rove independently of the project and do not open
   const more = bar.slice(bar.indexOf('"narrow-view-more"'))
   expect(more).toContain(".no_focus_follows()")
   expect(more).toContain("MoreEvent::Open")
+})
+
+test("2.7 scoped pickers keep their new header anchor while composer pickers remain mobile-friendly", () => {
+  const view = phoneSource("crates/opencode-pickers/src/view.rs")
+  expect(view).toContain('matches!(anchor, "agent" | "model" | "effort" | "speed")')
+  expect(view).toContain('} else { anchor };')
+  expect(view).toContain('finish_picker_menu(s.knobs(), p, &s.picker_anchor(kind),')
+  const presets = phoneSource("crates/opencode-pickers/src/presets/view.rs")
+  expect(presets).toContain("let trigger = ops.anchor();")
+  expect(presets).toContain("trigger.as_ref() == Kind::Model.key()")
+  expect(presets).toContain("} else { trigger.as_ref() };")
+})
+
+test("local Git history uses the existing off-thread Review job and memo invalidation", () => {
+  const review = phoneSource("features/review/src/lib.rs")
+  expect(review).toContain("pub git_history: android_git::History")
+  expect(review).toContain("git_history: android_git::History::default()")
+  expect(review).toContain("ReadGitHistory { session_id: String, base: String, dir: String, generation: u64 }")
+  const engine = phoneSource("features/review/src/engine.rs")
+  expect(engine).toContain("let result = crate::android_git::read_history(server, &base, &dir);")
+  expect(engine).toContain("crate::android_git::history_completed(host, &session_id, &base, &dir, generation, result, tx)")
+  const view = phoneSource("features/review/src/mobile/mod.rs")
+  expect(view).toContain("if let Some(history_button) = crate::android_git::history_button(s, p, id)")
+  const historyView = "return view_frame(p, col().w_full().child(back), history);"
+  expect(view).toContain("if let Some(history) = crate::android_git::history_panel(s, p, id)")
+  expect(view).toContain(historyView)
+  expect(view.indexOf(historyView)).toBeLessThan(view.indexOf("let toggle = has.then("))
+  expect(view.indexOf(historyView)).toBeLessThan(view.indexOf("let body = if has"))
+  expect(view).not.toContain("history_panel(s, p, id).unwrap_or(body)")
+  expect(view).toContain("} else {\n        view_frame(p, head, body)")
+  const versions = phoneSource("apps/desktop/src/plugin_host/native/diff/versions.rs")
+  expect(versions.match(/\.git_history\.hash\(&mut h\)/g)).toHaveLength(2)
 })
 
 test("Android view edits apply once per file to the pinned Desktop", () => {

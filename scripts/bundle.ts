@@ -15,7 +15,10 @@ function listener(source: string) {
   // before startup recovery so a resumed session also gets the pre-step hook.
   const boot = "if (lifecycle) {\n      yield* installRestartContinuity(context)"
   if (source.split(boot).length !== 2) throw Error("Review OpenCode server boot and session recovery")
+  const explicitBind = "if (Option.isSome(options.port))\n    return bind(options.hostname, options.port.value);"
+  if (source.split(explicitBind).length !== 2) throw Error("Review OpenCode explicit server bind")
   const code = source
+    .replace(explicitBind, "if (Option.isSome(options.port))\n    return bindLoopbackPort(options.hostname, options.port.value, bind);")
     .replace(
       'import { createServer } from "node:http";',
       `import { SdkPlugins } from "@opencode/core/plugin/sdk";
@@ -23,6 +26,7 @@ import { PluginPromise } from "@opencode/core/plugin/promise";
 import { Session as MobileSession } from "@opencode/core/session";
 import { Job as MobileJob } from "@opencode/core/job";
 import { watchTasks } from "ocm:tasks";
+import { bindLoopbackPort } from "ocm:loopback-port";
 import earlyCompact from "ocm:early-compact";`,
     )
     .replace(
@@ -53,6 +57,7 @@ import earlyCompact from "ocm:early-compact";`,
     !code.includes("import { BunHttpServer }") ||
     !code.includes('import earlyCompact from "ocm:early-compact"') ||
     !code.includes("yield* BunHttpServer.make(") ||
+    !code.includes("return bindLoopbackPort(options.hostname, options.port.value, bind);") ||
     code.includes("closeAllConnections") ||
     code.includes("NodeHttpServer.make(")
   )
@@ -75,6 +80,28 @@ function credentials(source: string) {
     source = source.replace(before, after)
   }
   return `import {seal, unseal} from "ocm:credentials";\n` + source
+}
+
+
+// The compiled upstream chunk renumbers shared schema aliases between versions.
+// Match its actual instruction-file constructor, import and both consumers together;
+// a stale or ambiguous alias must fail the mobile build rather than fail every prompt.
+export function instructionFileClass(source: string) {
+  const constructors = [...source.matchAll(
+    /return new (File\d*)\(\{\s*path: displayPath,\s*content: decoder\.decode\(file\.success\.bytes\)\s*\}\);/g,
+  )]
+  const alias = constructors[0]?.[1]
+  const imports = [...source.matchAll(/(?:^|\n)import\s*\{([^}]+)\}\s*from\s*"\.\/[\w.-]+\.js";/g)]
+    .flatMap((match) => match[1]!.split(",").map((name) => name.trim()))
+  const consumers = [...source.matchAll(
+    /outcomes\.filter\(\(item\) => item instanceof ([A-Za-z_$][\w$]*)\)/g,
+  )]
+  if (
+    constructors.length !== 1 || !alias ||
+    imports.filter((name) => name === alias).length !== 1 ||
+    consumers.length !== 2 || consumers.some((match) => match[1] !== alias)
+  ) throw Error("Review OpenCode instruction file schema alias")
+  return alias
 }
 
 export async function bundle() {
@@ -129,6 +156,9 @@ export async function bundle() {
           }))
           builder.onResolve({ filter: /^ocm:early-compact$/ }, () => ({
             path: join(root, ".opencode/plugins/early-compact/index.ts"),
+          }))
+          builder.onResolve({ filter: /^ocm:loopback-port$/ }, () => ({
+            path: join(root, "runtime/loopback-port.ts"),
           }))
           builder.onResolve({ filter: /^ocm:tasks$/ }, () => ({
             path: join(root, "runtime/task-events.ts"),
@@ -316,13 +346,14 @@ export async function bundle() {
                   "!environment.available ? Effect.undefined : Effect.result(environment.files.read(target, { offset: 0, length: MAX_BYTES2 + 1 }))"
                 if (instructionReader || source.split(read).length !== 2)
                   throw Error("Review instruction file reads")
+                const fileClass = instructionFileClass(source)
                 instructionReader = true
                 const contents = source.replace(
                   read,
                   `!environment.available ? Effect.undefined : environment.local && localRule(target)
                   ? Effect.promise(async () => {
                       const content = await readRule(target, MAX_BYTES2);
-                      return content === undefined ? undefined : new File2({path: displayPath, content});
+                      return content === undefined ? undefined : new ${fileClass}({path: displayPath, content});
                     })
                   : Effect.result(environment.files.read(target, { offset: 0, length: MAX_BYTES2 + 1 }))`,
                 )

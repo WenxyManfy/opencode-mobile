@@ -1,7 +1,7 @@
 {
-  "opencode": "2.6.7",
-  "commit": "e78283a2217c8c7501c5b45a4687ab1781f8e8c2",
-  "rune": "591bc516d500b169855c176a50eab40f38c11dec",
+  "opencode": "2.7.0",
+  "commit": "0bca64a044e2313bc4120aabb9b7eef995dcee1c",
+  "rune": "68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd",
   "rust": "1.99.1",
   "bun": "1.4.4",
   "bunLicenseSha256": "362fe32c954ec829240bd7429c53d705eef08c6bfa45ffc2d02005f857cba4dd",

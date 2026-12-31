@@ -131,27 +131,39 @@ $&`,
 $&`,
       ),
   )
-  adapt("features/projects/src/import.rs", (src) =>
-    src
-      .replace(
-        "use std::path::{Path, PathBuf};",
+  adapt("features/projects/src/import.rs", (src) => {
+    // 2.7.0 split the native-only Path import from PathBuf. Keep the event and
+    // effect payloads aligned with the SAF picker without dropping the host path.
+    const changes: [string, string][] = [
+      [
+        `#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;`,
         `#[cfg(not(target_os = "android"))]
 use std::path::PathBuf as ImportFile;
 #[cfg(target_os = "android")]
 type ImportFile = serde_json::Value;`,
-      )
-      .replace("file: Option<PathBuf>", "file: Option<ImportFile>")
-      .replace("file: PathBuf", "file: ImportFile")
-      .replace("target, &file, token", "target, file, token")
-      .replace("path: &Path,", "path: ImportFile,")
-      .replace(
+      ],
+      ["file: Option<PathBuf>", "file: Option<ImportFile>"],
+      ["file: PathBuf", "file: ImportFile"],
+      ["target, &file, token", "target, file, token"],
+      ["path: &Path,", "path: ImportFile,"],
+      [
         "    let parsed = std::fs::read_to_string(path)",
         `    #[cfg(target_os = "android")]
     let parsed: Result<Value, String> = Ok(path);
     #[cfg(not(target_os = "android"))]
 $&`,
-      ),
-  )
+      ],
+    ]
+    // A changed import or payload anchor must fail preparation rather than
+    // leaving a partially adapted Rust module for the full native build.
+    for (const [before, after] of changes) {
+      if (src.split(before).length !== 2) throw Error(`Review Desktop JSON import adapter: ${before}`)
+      src = src.replace(before, after)
+    }
+    return src
+  })
 
   adapt("features/session-menu/src/host.rs", (src) =>
     src.replace(

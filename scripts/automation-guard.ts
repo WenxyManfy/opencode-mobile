@@ -7,7 +7,7 @@ export function automationGuard(source: string) {
   const code = "const outcome = yield* running(record.id, run3(owner, action, {"
   const scheduled = "const runScheduled = Effect.fnUntraced(function* (id, from) {\n    if (manual.has(id))\n      return;"
   const manual = 'runNow: Effect.fn("Automation.runNow")(function* (id) {'
-  if ([transition, settle, shell, code, scheduled, manual, "const lease = yield* make38("].some(
+  if ([transition, settle, shell, code, scheduled, manual, "const lease = yield* make25({ key: LEADER_KEY, owner: ownerID, ttl: LEADER_TTL });"].some(
     (hook) => source.split(hook).length !== 2,
   )) throw Error("Review OpenCode scheduled action recovery")
   const arm = "if (!(yield* beginTimer(db, lease, record, run))) return;"

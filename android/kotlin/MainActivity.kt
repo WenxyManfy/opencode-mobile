@@ -139,6 +139,41 @@ private object Core {
     }
 }
 
+// The public launcher never forwards the original Intent. Copy only the bounded plain
+// text; URI grants, ClipData, HTML, subjects, flags and unrelated extras stay outside Rune.
+private object ShareDraft {
+    private const val MAX_BYTES = 16 * 1024
+    private const val MAX_LINES = 200
+
+    fun isShare(intent: Intent?): Boolean =
+        intent != null && intent.action == Intent.ACTION_SEND &&
+            (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+
+    fun target(context: Context, intent: Intent?, destination: Class<out Activity>): Intent? {
+        val source = intent ?: return null
+        if (!isShare(source) || source.type != "text/plain") return null
+        val raw = runCatching { source.getCharSequenceExtra(Intent.EXTRA_TEXT) }.getOrNull() ?: return null
+        if (raw.length !in 1..MAX_BYTES) return null
+        val text = raw.toString()
+        if (text.isBlank() || text.contains('\u0000') ||
+            text.toByteArray(Charsets.UTF_8).size > MAX_BYTES ||
+            text.count { it == '\n' } >= MAX_LINES) return null
+        return Intent(context, destination).apply {
+            action = Intent.ACTION_SEND
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+    }
+
+    fun unavailable(context: Context) {
+        android.widget.Toast.makeText(context,
+            if (context.resources.configuration.locales[0].language == "ru")
+                "Не удалось принять текст. Поделитесь обычным текстом до 16 КиБ и 200 строк."
+            else "Could not receive text. Share plain text up to 16 KiB and 200 lines.",
+            android.widget.Toast.LENGTH_LONG).show()
+    }
+}
+
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -147,8 +182,12 @@ class MainActivity : Activity() {
         if (!Core.running()) {
             setContentView(LaunchWordmark.begin(this))
         }
-        // Bind a notification tap to this launch. Only an explicit retry may reuse it.
-        boot(TaskMonitor.takeTarget(this) ?: Intent(this, DesktopActivity::class.java))
+        // A fresh user share takes priority over an old notification target. Do not replay
+        // consumed shares during activity restoration or forward untrusted intent metadata.
+        val notification = TaskMonitor.takeTarget(this)
+        val shared = if (savedInstanceState == null) ShareDraft.target(this, intent, DesktopActivity::class.java) else null
+        if (savedInstanceState == null && ShareDraft.isShare(intent) && shared == null) ShareDraft.unavailable(this)
+        boot(shared ?: notification ?: Intent(this, DesktopActivity::class.java))
     }
     private fun boot(target: Intent) {
         thread(name="opencode-boot") {
@@ -183,9 +222,10 @@ class RestartActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(null)
         // Only this replacement of the non-exported DesktopActivity accepts a tap.
-        // MainActivity is a public launcher and never forwards external extras or URLs.
+        // MainActivity is a public launcher; pass a fresh text-only share if one was pending.
         TaskMonitor.rememberTap(intent)
-        startActivity(Intent(this, MainActivity::class.java))
+        val shared = if (savedInstanceState == null) ShareDraft.target(this, intent, MainActivity::class.java) else null
+        startActivity(shared ?: Intent(this, MainActivity::class.java))
         finish()
     }
 }
@@ -196,6 +236,11 @@ class DesktopActivity : RuneActivity() {
     override fun createSplashView(): android.view.View? = LaunchWordmark.resume(this)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Rune does not dispatch restored intents; also clear the old SEND before
+        // a service restart can see it again in onResume.
+        if (savedInstanceState != null && intent?.action == Intent.ACTION_SEND) {
+            setIntent(Intent(this, DesktopActivity::class.java))
+        }
         super.onCreate(savedInstanceState)
         densityDpi = resources.configuration.densityDpi
         runeView.onFirstFrame = {
@@ -222,7 +267,8 @@ class DesktopActivity : RuneActivity() {
         super.onResume()
         if (!Core.running()) {
             TaskMonitor.rememberTap(intent)
-            startActivity(Intent(this, MainActivity::class.java))
+            startActivity(ShareDraft.target(this, intent, MainActivity::class.java)
+                ?: Intent(this, MainActivity::class.java))
             finish()
         } else {
             if (intent?.action == Intent.ACTION_VIEW) setIntent(Intent(this, DesktopActivity::class.java))
@@ -233,6 +279,16 @@ class DesktopActivity : RuneActivity() {
     override fun onPause() {
         super.onPause()
         TaskMonitor.pause(this)
+    }
+
+    override fun dispatchShareIntent(intent: Intent?): Boolean {
+        if (!ShareDraft.isShare(intent) || !Core.running()) return false
+        val sanitized = ShareDraft.target(this, intent, DesktopActivity::class.java)
+        // The native hook must not see the original extras or a share again on later recreation.
+        setIntent(Intent(this, DesktopActivity::class.java))
+        val received = sanitized != null && super.dispatchShareIntent(sanitized)
+        if (!received) ShareDraft.unavailable(this)
+        return received
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -98,6 +98,145 @@ pub(crate) fn back(s: &mut App, event: rune::BackGestureEvent, tx: &mut rune::Tx
     true
 }
 
+// Rune buffers cold Android shares before its first frame. Keep a second, bounded
+// in-memory queue until Desktop's persisted drafts have been hydrated; a later restore
+// must never replace a newly shared prompt or let us overwrite the user's open draft.
+const SHARE_MAX_BYTES: usize = 16 * 1024;
+const SHARE_MAX_LINES: usize = 200;
+const SHARE_CAPACITY: usize = 4;
+const SHARE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+struct PendingShare {
+    text: String,
+    deadline: std::time::Instant,
+}
+static SHARE_DRAFTS: Mutex<std::collections::VecDeque<PendingShare>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn shared_text(content: rune::SharedContent) -> Option<String> {
+    if content.mime.as_deref() != Some("text/plain") || !content.files.is_empty()
+        || content.html.is_some() || content.subject.is_some() { return None; }
+    let text = content.text?;
+    if text.trim().is_empty() || text.len() > SHARE_MAX_BYTES || text.contains('\0')
+        || text.bytes().filter(|&b| b == b'\n').count() >= SHARE_MAX_LINES { return None; }
+    Some(text)
+}
+
+#[cfg(test)]
+mod share_draft_tests {
+    use super::*;
+    fn plain(text: impl Into<String>) -> rune::SharedContent {
+        rune::SharedContent::new().with_mime("text/plain").with_text(text)
+    }
+
+    #[test]
+    fn text_validation_preserves_plain_text_and_rejects_other_payloads() {
+        let prompt = "  !example\nПривет  ";
+        assert_eq!(shared_text(plain(prompt)).as_deref(), Some(prompt));
+        assert!(shared_text(plain(" ")).is_none());
+        assert!(shared_text(plain("\0hidden")).is_none());
+        assert!(shared_text(plain("x".repeat(SHARE_MAX_BYTES))).is_some());
+        assert!(shared_text(plain("й".repeat(SHARE_MAX_BYTES / 2 + 1))).is_none());
+        assert!(shared_text(plain("\na".repeat(SHARE_MAX_LINES))).is_none());
+        assert!(shared_text(rune::SharedContent::new().with_text("no MIME")).is_none());
+        assert!(shared_text(plain("x").with_html("<b>x</b>")).is_none());
+        assert!(shared_text(plain("x").with_subject("subject")).is_none());
+    }
+}
+
+fn share_error(s: &mut App) {
+    let (title, detail) = if opencode_i18n::locale().id() == "ru" {
+        ("Не удалось открыть черновик", "Поделитесь текстом ещё раз после запуска OpenCode.")
+    } else {
+        ("Could not open draft", "Share the text again after OpenCode starts.")
+    };
+    crate::status_toast::fail(s, title, detail);
+}
+
+fn receive_share(s: &mut App, content: rune::SharedContent, tx: &mut rune::Tx) {
+    let Some(text) = shared_text(content) else { return };
+    let accepted = {
+        let mut pending = SHARE_DRAFTS.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() >= SHARE_CAPACITY { false } else {
+            pending.push_back(PendingShare { text, deadline: std::time::Instant::now() + SHARE_WAIT });
+            true
+        }
+    };
+    if !accepted { share_error(s); }
+    tx.instant();
+}
+
+fn poll_share(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
+    use opencode_kit::servers::ServerKey;
+    let (pending, expired) = {
+        let mut queue = SHARE_DRAFTS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = queue.len();
+        let clock = std::time::Instant::now();
+        queue.retain(|share| share.deadline > clock);
+        (!queue.is_empty(), queue.len() != before)
+    };
+    if expired { share_error(s); }
+    if !pending { return expired; }
+    if !s.kernel.slots.get(&crate::restore::RESTORE).hydrated() || !s.live() {
+        tx.wake_at(now + 0.5);
+        return expired;
+    }
+    // A warm app may have checked out another server or listed its embedded
+    // loopback endpoint under an explicit key. Match the actual embedded handle.
+    let embedded = |key: &ServerKey| crate::servers::runtime::live_server_for_key(s, key)
+        .is_some_and(|server| server.android_embedded());
+    let active = crate::servers::runtime::active(s).clone();
+    let local = if embedded(&active) { Some(active) } else {
+        s.checkout.keys().into_iter().find(embedded)
+    };
+    let Some(local) = local else {
+        tx.wake_at(now + 0.5);
+        return expired;
+    };
+    // Always use the app-owned local Workspace, not a path or remote URL supplied
+    // by the external app or the last active tab. The local service creates Workspace.
+    let workspace = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .map(|home| home.join("projects/Workspace"));
+    let Some(directory) = workspace.filter(|path| path.is_absolute() && path.is_dir() && path.canonicalize().ok().as_ref() == Some(path))
+        .and_then(|path| path.into_os_string().into_string().ok()) else {
+        tx.wake_at(now + 0.5);
+        return expired;
+    };
+    let Some(share) = SHARE_DRAFTS.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { return expired };
+    s.close_project_switcher(false);
+    s.project_state.home_menu_open = false;
+    // Select a newly allocated draft tab through Desktop's normal tab switch, which
+    // parks the previous composer and checks out the selected server. Unlike new_draft_tab,
+    // this path does not apply the user's default destination (including async worktree
+    // restores), so a share always targets this explicit private Workspace.
+    let id = crate::shell::tabs::draft_id();
+    let tab = crate::shell::tabs::Tab::draft(id.clone(), directory.clone()).on(local.clone());
+    s.tabs.push(tab);
+    s.select_tab(&id, tx);
+    let valid_draft = crate::servers::runtime::active(s) == &local
+        && matches!(&*s.route, crate::Route::Draft(open) if open == &id)
+        && s.tabs.iter().any(|tab| tab.is_draft() && tab.id == id && tab.server == local && tab.directory == directory)
+        && s.draft_dir() == directory.as_str()
+        && !s.draft_creates() && !s.draft_has_content(&id);
+    if valid_draft && s.composer.text.is_empty() {
+        *s.composer = rune::TextEdit::new(share.text);
+        s.composer.focused = false;
+        s.save_tabs();
+        tx.instant();
+        tx.settle();
+    } else {
+        share_error(s);
+    }
+    // Subsequent shares get their own non-overwriting draft through the same gate.
+    if !SHARE_DRAFTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() { tx.wake_at(now + 0.05); }
+    true
+}
+
+fn poll_android(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
+    let changed = crate::poll(s, now, tx);
+    poll_share(s, now, tx) || changed
+}
+
 fn start() {
     if std::env::var_os("OPENCODE_SERVER_URL").is_none() {
         return;
@@ -111,6 +250,7 @@ fn start() {
     let observations = monitor.clone();
     let app = rune_app(AppSpec {
         families: appearance::launch_families(),
+        poll: Some(poll_android),
         ..spec(App::new)
     })
     .init_send(App::prewarm_initial, move |(window, boot)| {
@@ -132,6 +272,7 @@ fn start() {
             launch::ready(s, tx)
         });
     })
+    .on_share(receive_share)
     .on_open_url(|s, url, tx| {
         if let Some(id) = url.strip_prefix("ocmobile://session/")
             && id.starts_with("ses_") && (5..=132).contains(&id.len())

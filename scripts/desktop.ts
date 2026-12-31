@@ -60,6 +60,40 @@ function adapt(path: string, change: (src: string) => string) {
   put(join(desktop, path), threadLocals(path, result))
 }
 
+
+// Rune's updater cannot expose tar_zst on mobile. Reuse its exact pinned portable
+// extractor AND its crate-root confinement module, with the feature and Unicode
+// dependency needed by the original case-folded and on-disk symlink checks.
+export function portableTarZstManifest(source: string, rune: string) {
+  const reexportDependency = 'rune-update = { workspace = true, features = ["tar-zst"] }'
+  if (
+    source.split(reexportDependency).length !== 2 ||
+    source.includes("[features]") ||
+    source.includes(`[target.'cfg(target_os = "android")'.dependencies]`)
+  ) throw Error("Review portable tar-zst manifest")
+  return source +
+    `\n[features]\ndefault = ["tar-zst"]\ntar-zst = ["dep:rune-zstd", "dep:rune-unicode"]\n` +
+    `\n[target.'cfg(target_os = "android")'.dependencies]\nrune-zstd = { path = "../../${rune}/crates/rune-zstd", optional = true }\nrune-unicode = { path = "../../${rune}/crates/rune-unicode", optional = true }\n`
+}
+
+export function portableTarZstLib(source: string, rune: string) {
+  const reexport = "pub use rune_update::tar_zst::*;"
+  if (source.split(reexport).length !== 2) throw Error("Review portable tar-zst re-export")
+  return source.replace(
+    reexport,
+    `#[cfg(not(target_os = "android"))]
+pub use rune_update::tar_zst::*;
+#[cfg(target_os = "android")]
+#[path = "../../../${rune}/crates/rune-update/src/path_confinement.rs"]
+pub(crate) mod path_confinement;
+#[cfg(target_os = "android")]
+#[path = "../../../${rune}/crates/rune-update/src/tar_zst/mod.rs"]
+mod portable;
+#[cfg(target_os = "android")]
+pub use portable::*;`,
+  )
+}
+
 export function prepare(device = true) {
   const stamp = join(staging, "revision")
   if (!existsSync(stamp) || read(stamp) !== versions.commit) {
@@ -192,24 +226,8 @@ fn create_unlinked_posix_shm`,
     ),
   )
   // Rune's mobile updater excludes tar_zst; the portable extractor is also a browser dependency.
-  adapt(
-    "crates/tar-zst/Cargo.toml",
-    (src) =>
-      src +
-      `\n[target.'cfg(target_os = "android")'.dependencies]\nrune-zstd = { path = "../../${rune}/crates/rune-zstd" }\n`,
-  )
-  adapt("crates/tar-zst/src/lib.rs", (src) =>
-    src.replace(
-      "pub use rune_update::tar_zst::*;",
-      `#[cfg(not(target_os = "android"))]
-pub use rune_update::tar_zst::*;
-#[cfg(target_os = "android")]
-#[path = "../../../${rune}/crates/rune-update/src/tar_zst/mod.rs"]
-mod portable;
-#[cfg(target_os = "android")]
-pub use portable::*;`,
-    ),
-  )
+  adapt("crates/tar-zst/Cargo.toml", (src) => portableTarZstManifest(src, rune))
+  adapt("crates/tar-zst/src/lib.rs", (src) => portableTarZstLib(src, rune))
   adapt("crates/opencode-kit/src/client.rs", (src) => {
     const client = src.replace(
       'std::env::var("OPENCODE_SERVER_PASSWORD")\n            .ok()',
