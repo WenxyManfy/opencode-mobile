@@ -6,6 +6,7 @@ import { phoneLayout } from "./phone-layout"
 import { mobileLocale } from "./mobile-locale"
 import { mobileAttachments } from "./mobile-attachments"
 import { taskLinks } from "./task-links"
+import { projectSkillPreview } from "./project-skill-preview"
 import { touchFixes } from "./touch-fixes"
 import versions from "../versions.json"
 
@@ -187,6 +188,7 @@ export function prepare(device = true) {
   phoneLayout(mobileLocale(touchFixes(mobile)))
   mobileAttachments(mobile)
   taskLinks(mobile)
+  projectSkillPreview(mobile)
   adapt("apps/desktop/src/workspace/lifecycle/launch/last_exit/os/unix.rs", (src) =>
     src.replace(/fn siginfo_fault_addr[^]*?\n}/, (fn) =>
       fn.replaceAll('target_os = "linux"', 'any(target_os = "linux", target_os = "android")'),

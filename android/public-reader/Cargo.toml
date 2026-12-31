@@ -1,0 +1,11 @@
+[package]
+name = "ocmobile-public-reader"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Deliberately standalone until a separate reviewed Android bridge exists.
+# Match the pinned Desktop native transport, with no cookie/compression features.
+[dependencies]
+browser-policy = { path = "../../upstream/opencode/packages/desktop/crates/browser-policy" }
+ureq = { version = "=3.5.0", default-features = false, features = ["rustls"] }

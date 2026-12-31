@@ -84,7 +84,7 @@ pub(super) fn completed(host: &mut dyn ReviewHost, sid: &str, base: String, dir:
 
 // Android-local commit history. The data reader is kept separate from Rune so
 // the same command/path logic can be exercised on a disposable host repository.
-pub use history_reader::{Commit, CommitError, CommitPreview, CommitRequest, HistoryError};
+pub use history_reader::{Commit, CommitError, CommitPreview, CommitRequest, HistoryError, StageError, StagePreview, StageSelection};
 mod history_reader {
     use std::{ffi::OsStr, io::Read, path::{Path, PathBuf}, process::{Command, ExitStatus, Stdio}, time::{Duration, Instant}};
 
@@ -480,12 +480,15 @@ mod history_reader {
         }
     }
     fn direct_branch_matches(meta: &Path, snapshot: &CommitPreview) -> bool {
+        direct_ref_matches(meta, &snapshot.branch, &snapshot.parent)
+    }
+    fn direct_ref_matches(meta: &Path, branch: &str, parent: &str) -> bool {
         // A no-deref update with an old OID may still prepare if a direct
         // branch was switched to a same-parent symbolic alias. Require the
         // actual direct ref under Git's prepared branch lock, not its resolved
         // value. Files-backed packed refs contain only OID/refname records.
-        match small_text(&meta.join(&snapshot.branch)) {
-            Ok(Some(loose)) => loose.strip_suffix('\n') == Some(snapshot.parent.as_str()),
+        match small_text(&meta.join(branch)) {
+            Ok(Some(loose)) => loose.strip_suffix('\n') == Some(parent),
             Ok(None) => {
                 let Ok(Some(packed)) = small_text(&meta.join("packed-refs")) else { return false; };
                 let mut matches = 0;
@@ -493,8 +496,8 @@ mod history_reader {
                     if line.starts_with('#') || line.starts_with('^') || line.is_empty() { continue; }
                     let Some((hash, name)) = line.split_once(' ') else { return false; };
                     if !oid(hash) { return false; }
-                    if name == snapshot.branch {
-                        if hash != snapshot.parent { return false; }
+                    if name == branch {
+                        if hash != parent { return false; }
                         matches += 1;
                     }
                 }
@@ -593,7 +596,7 @@ mod history_reader {
     // Windows host fixture checks creation/write times in addition to the
     // marker. This defends against ordinary Git writers, not hostile same-UID
     // code that can replace private repository paths during any system call.
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Hash, PartialEq, Eq)]
     struct FileIdentity(u64, u64);
     fn identity(meta: &std::fs::Metadata) -> FileIdentity {
         #[cfg(unix)] { use std::os::unix::fs::MetadataExt; FileIdentity(meta.dev(), meta.ino()) }
@@ -722,6 +725,451 @@ mod history_reader {
         // before reporting failure; never retry the write automatically.
         let confirmed = repo.line(git, &["rev-parse", "--verify", &snapshot.branch], None, Instant::now() + Duration::from_secs(2));
         match confirmed { Ok(value) if value == commit => Ok(commit), Ok(value) if value == snapshot.parent => Err(CommitError::Failed), _ => Err(CommitError::Uncertain) }
+    }
+
+    // Staging is intentionally narrower than `git add`: only explicitly chosen
+    // existing regular tracked paths from the Review pane, at most twenty.
+    // No filters, text conversion, deletes, renames, new files or automatic
+    // selections. Use Git's object/index plumbing without invoking a shell.
+    const MAX_SELECTED: usize = 20;
+    const MAX_FILE: u64 = 8 * 1024 * 1024;
+    const MAX_STAGE_BYTES: usize = 24 * 1024 * 1024;
+    const MAX_INDEX_REPORT: usize = 2 * 1024 * 1024;
+    #[derive(Debug, Clone, Hash, Eq, PartialEq)]
+    pub enum StageError { Guard(CommitError), Selection, UnsafePath, NotTracked, Conversion, NoChange, Stale, TooLarge, Uncertain, LockCleanupUncertain }
+    impl From<CommitError> for StageError { fn from(error: CommitError) -> Self { Self::Guard(error) } }
+    impl From<HistoryError> for StageError { fn from(error: HistoryError) -> Self { Self::Guard(error.into()) } }
+    #[derive(Clone, Hash, Eq, PartialEq)]
+    struct StageStamp { id: FileIdentity, bytes: u64, modified: Option<std::time::SystemTime>, #[cfg(unix)] ctime: (i64,i64) }
+    #[derive(Clone, Hash, Eq, PartialEq)]
+    pub struct StageFile { pub path: String, pub old_mode: String, pub old_oid: String, pub new_mode: String, pub new_oid: String, stamp: StageStamp }
+    #[derive(Clone, Hash, Eq, PartialEq)]
+    pub struct StagePreview { pub branch: String, pub parent: String, pub files: Vec<StageFile>, index_oid: String, config_oid: String, index_id: FileIdentity, repo_id: FileIdentity, tree_id: FileIdentity }
+    #[derive(Clone)]
+    pub struct StageSelection { pub paths: Vec<String> }
+    impl std::fmt::Debug for StageSelection {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("StageSelection(<private>)") }
+    }
+    impl std::fmt::Debug for StagePreview {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("StagePreview(<private>)") }
+    }
+    // Reject invisible format/bidi controls and misleading whitespace before
+    // presenting a path or branch for explicit approval. This conservative
+    // display guard is not a Unicode confusable or general secret detector.
+    fn stage_display_safe(value: &str) -> bool {
+        !value.chars().any(|c| c.is_control() || (c.is_whitespace() && c != ' ')
+            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'))
+    }
+    pub(super) fn stageable_path(path: &str) -> bool {
+        if !printable(path, 512) || !stage_display_safe(path) || path.contains(['\\', ':']) { return false; }
+        for part in path.split('/') {
+            let normal = part.to_ascii_lowercase();
+            if part.is_empty() || part.trim()!=part || matches!(part, "." | "..") { return false; }
+            // Known credential filenames AND directories are excluded at
+            // every level. Arbitrary source can still contain secrets.
+            if normal == ".env" || normal.starts_with(".env.") || matches!(normal.as_str(),
+                ".git" | ".keys" | "keys" | ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker"
+                | ".secret" | "secret" | ".secrets" | "secrets" | ".credentials" | "credentials"
+                | ".tokens" | "tokens" | "private_keys" | "private-keys"
+                | ".npmrc" | ".pypirc" | ".netrc" | ".git-credentials" | ".gitmodules" | ".gitattributes"
+                | "credentials.json" | "secrets.json" | "auth.json" | "token.json" | "id_rsa" | "id_ed25519")
+                || [".pem", ".key", ".pfx", ".p12", ".jks", ".keystore"].iter().any(|suffix| normal.ends_with(*suffix)) { return false; }
+        }
+        true
+    }
+    fn stage_global_attributes(home: &Path) -> Result<(), StageError> {
+        // The isolated Git process never reads system/global configuration.
+        // Do not silently bypass an app-owned default attributes file either:
+        // it can request content conversion without a global gitconfig.
+        // Refuse the feature rather than read, follow or modify these files.
+        let home = home.canonicalize().map_err(|_| CommitError::Outside)?;
+        for config in [home.join(".config"), home.join("config")] {
+            match metadata(&config).map_err(|_| StageError::Conversion)? {
+                None => continue,
+                Some(m) if m.is_dir() => {},
+                _ => return Err(StageError::Conversion),
+            }
+            let git = config.join("git");
+            match metadata(&git).map_err(|_| StageError::Conversion)? {
+                None => continue,
+                Some(m) if m.is_dir() => {},
+                _ => return Err(StageError::Conversion),
+            }
+            if metadata(&git.join("attributes")).map_err(|_| StageError::Conversion)?.is_some() { return Err(StageError::Conversion); }
+        }
+        Ok(())
+    }
+    // Bounded stdin for plumbing hashes/index-info; Git still inherits the
+    // same empty environment, forbidden protocols, hooks and lazy fetch guard.
+    impl CommitRepo {
+        fn stage_command(&self, git: &Path, args: &[&str], input: Option<&[u8]>, index: Option<&Path>, limit: usize, deadline: Instant) -> Result<Vec<u8>, StageError> {
+            use std::io::Write;
+            if Instant::now() >= deadline { return Err(CommitError::Busy.into()); }
+            let git_dir = format!("--git-dir={}", git_path(&self.meta)?);
+            let worktree = format!("--work-tree={}", git_path(&self.tree)?);
+            let mut argv = vec![git_dir.as_str(), worktree.as_str(), "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.attributesFile=/dev/null", "--literal-pathspecs"];
+            argv.extend_from_slice(args);
+            let mut cmd = git_command(git, &self.tree, &git_path(&self.meta)?, &git_path(&self.objects)?, &argv.iter().map(OsStr::new).collect::<Vec<_>>(), index)?;
+            cmd.env("GIT_ATTR_NOSYSTEM", "1");
+            let mut child = cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| CommitError::Unavailable)?;
+            let Some(pipe) = child.stdout.take() else { let _ = child.kill(); let _ = child.wait(); return Err(CommitError::Failed.into()); };
+            let reader = std::thread::spawn(move || {
+                let mut bytes = Vec::new(); pipe.take((limit + 1) as u64).read_to_end(&mut bytes).map(|_| bytes)
+            });
+            let writer = input.map(|bytes| {
+                let bytes = bytes.to_vec();
+                let pipe = child.stdin.take();
+                std::thread::spawn(move || pipe.ok_or(std::io::ErrorKind::BrokenPipe)?.write_all(&bytes))
+            });
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    Ok(None) => break Err(CommitError::Busy),
+                    Err(_) => break Err(CommitError::Failed),
+                }
+            };
+            if status.is_err() { let _ = child.kill(); let _ = child.wait(); }
+            let written = writer.map(|w| w.join().ok().is_some_and(|r| r.is_ok())).unwrap_or(true);
+            let bytes = reader.join().map_err(|_| CommitError::Failed)?.map_err(|_| CommitError::Failed)?;
+            if bytes.len() > limit { return Err(StageError::TooLarge); }
+            if !status?.success() || !written { return Err(CommitError::Failed.into()); }
+            Ok(bytes)
+        }
+        fn raw_hash(&self, git: &Path, bytes: &[u8], write: bool, deadline: Instant) -> Result<String, StageError> {
+            let args = if write { vec!["hash-object", "-w", "--stdin", "--no-filters"] } else { vec!["hash-object", "--stdin", "--no-filters"] };
+            let result = self.stage_command(git, &args, Some(bytes), None, 128, deadline)?;
+            let text = std::str::from_utf8(&result).map_err(|_| CommitError::Invalid)?.trim_end_matches(['\r','\n']);
+            if !oid(text) { return Err(CommitError::Invalid.into()); }
+            Ok(text.to_owned())
+        }
+        fn stage_policy(&self, git: &Path, deadline: Instant) -> Result<(bool, String), StageError> {
+            // Same ordinary repo/config/identity restriction as commit. Raw
+            // bytes are staged only where normal Git would not convert them.
+            self.identity(git, deadline)?;
+            let raw = self.run(git, &["config", "--local", "--no-includes", "--null", "--list"], None, deadline)?;
+            let text = std::str::from_utf8(&raw).map_err(|_| CommitError::Unsupported)?;
+            let mut filemode = cfg!(unix);
+            for pair in text.strip_suffix('\0').unwrap_or(text).split('\0') {
+                let (key, value) = pair.split_once('\n').ok_or(CommitError::Unsupported)?;
+                let value = value.to_ascii_lowercase();
+                let off = matches!(value.as_str(), "false" | "no" | "off" | "0");
+                if key.eq_ignore_ascii_case("core.autocrlf") || key.eq_ignore_ascii_case("core.safecrlf") {
+                    if !off { return Err(StageError::Conversion); }
+                }
+                if key.eq_ignore_ascii_case("core.filemode") {
+                    filemode = if off { false } else if matches!(value.as_str(), "true" | "yes" | "on" | "1") { true } else { return Err(CommitError::Unsupported.into()); };
+                }
+            }
+            let config = small_text(&self.meta.join("config"))?.ok_or(CommitError::Unsupported)?;
+            Ok((filemode, self.raw_hash(git, config.as_bytes(), false, deadline)?))
+        }
+        fn stage_branch(&self, git: &Path, deadline: Instant) -> Result<(String, String), StageError> {
+            let branch = self.line(git, &["symbolic-ref", "--no-recurse", "-q", "HEAD"], None, deadline).map_err(|_| CommitError::Unsupported)?;
+            if !branch.starts_with("refs/heads/") || !stage_display_safe(&branch) || branch.len() > 320 || self.run(git, &["check-ref-format", &branch], None, deadline).is_err() { return Err(CommitError::Unsupported.into()); }
+            let parent = self.line(git, &["rev-parse", "--verify", "HEAD^{commit}"], None, deadline).map_err(|_| CommitError::Unsupported)?;
+            if !oid(&parent) || !direct_ref_matches(&self.meta, &branch, &parent) { return Err(CommitError::Unsupported.into()); }
+            Ok((branch, parent))
+        }
+        fn raw_attributes(&self, git: &Path, path: &str, deadline: Instant) -> Result<(), StageError> {
+            // Do not allow linked attribute files to redirect Git outside the
+            // selected project. Index-backed attributes remain ordinary Git
+            // blob reads with alternates/lazy fetch disabled by repo guards.
+            let check_file = |attr: PathBuf| -> Result<(),StageError> {
+                if let Some(meta) = metadata(&attr)? {
+                    if !meta.is_file() || meta.len() > LIMIT as u64 || attr.canonicalize().ok().as_ref() != Some(&attr) { return Err(StageError::UnsafePath); }
+                    #[cfg(unix)] { use std::os::unix::fs::MetadataExt; if meta.nlink()!=1 { return Err(StageError::UnsafePath); } }
+                }
+                Ok(())
+            };
+            check_file(self.meta.join("info/attributes"))?;
+            let full = self.tree.join(path);
+            for parent in full.parent().ok_or(StageError::UnsafePath)?.ancestors().take_while(|p| p.starts_with(&self.tree)) {
+                check_file(parent.join(".gitattributes"))?;
+            }
+            let raw = self.stage_command(git, &["check-attr", "-z", "filter", "text", "eol", "ident", "working-tree-encoding", "--", path], None, None, LIMIT, deadline)?;
+            let raw = raw.strip_suffix(&[0]).ok_or(CommitError::Invalid)?;
+            let fields: Vec<&[u8]> = raw.split(|b| *b == 0).collect();
+            let attrs = ["filter", "text", "eol", "ident", "working-tree-encoding"];
+            if fields.len() != attrs.len() * 3 { return Err(CommitError::Invalid.into()); }
+            for (record, attr) in fields.chunks_exact(3).zip(attrs) {
+                if record[0] != path.as_bytes() || record[1] != attr.as_bytes() { return Err(CommitError::Invalid.into()); }
+                if !matches!(record[2], b"unspecified" | b"unset") { return Err(StageError::Conversion); }
+            }
+            Ok(())
+        }
+        fn tracked_head(&self, git: &Path, parent: &str, path: &str, deadline: Instant) -> Result<(), StageError> {
+            let raw = self.stage_command(git, &["ls-tree", "-z", parent, "--", path], None, None, LIMIT, deadline)?;
+            let row = raw.strip_suffix(&[0]).ok_or(StageError::NotTracked)?;
+            let tab = row.iter().position(|b| *b == b'\t').ok_or(StageError::NotTracked)?;
+            let fields: Vec<_> = std::str::from_utf8(&row[..tab]).map_err(|_| StageError::NotTracked)?.split(' ').collect();
+            if row[tab+1..] != *path.as_bytes() || fields.len()!=3 || !matches!(fields[0], "100644" | "100755") || fields[1]!="blob" || !oid(fields[2]) { return Err(StageError::NotTracked); }
+            Ok(())
+        }
+    }
+    // The pinned Git's debug records are the exact index entry, stage and stat
+    // fields/flags. Preserve every unselected record byte-for-byte, not just
+    // its pathname and OID. Unknown/malformed record layout fails closed.
+    #[derive(Clone, PartialEq, Eq)]
+    struct IndexRecord { mode: String, oid: String, debug: Vec<u8>, flags: String }
+    type IndexRecords = std::collections::BTreeMap<Vec<u8>, IndexRecord>;
+    fn parse_index(mut data: &[u8]) -> Result<IndexRecords, StageError> {
+        let mut records = IndexRecords::new();
+        while !data.is_empty() {
+            let nul = data.iter().position(|b| *b == 0).ok_or(CommitError::Invalid)?;
+            let row = &data[..nul];
+            let tab = row.iter().position(|b| *b == b'\t').ok_or(CommitError::Invalid)?;
+            let header: Vec<_> = std::str::from_utf8(&row[..tab]).map_err(|_| CommitError::Invalid)?.split(' ').collect();
+            if header.len() != 3 || !oid(header[1]) || header[2] != "0" { return Err(CommitError::Unsupported.into()); }
+            let path = row[tab+1..].to_vec();
+            if path.is_empty() { return Err(CommitError::Invalid.into()); }
+            data = &data[nul+1..];
+            let original = data;
+            let mut flags = None;
+            for prefix in [b"  ctime: ".as_slice(), b"  mtime: ", b"  dev: ", b"  uid: ", b"  size: "] {
+                let end = data.iter().position(|b| *b == b'\n').ok_or(CommitError::Invalid)?;
+                let line = &data[..end];
+                if !line.starts_with(prefix) { return Err(CommitError::Invalid.into()); }
+                if prefix == b"  size: " {
+                    let text = std::str::from_utf8(line).map_err(|_| CommitError::Invalid)?;
+                    let value = text.split_once("\tflags: ").ok_or(CommitError::Invalid)?.1;
+                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(CommitError::Invalid.into()); }
+                    flags = Some(value.to_owned());
+                }
+                data = &data[end+1..];
+            }
+            let debug = original[..original.len()-data.len()].to_vec();
+            let entry = IndexRecord { mode: header[0].to_owned(), oid: header[1].to_owned(), debug, flags: flags.ok_or(CommitError::Invalid)? };
+            if records.insert(path, entry).is_some() { return Err(CommitError::Unsupported.into()); }
+        }
+        Ok(records)
+    }
+    fn read_index_records(repo: &CommitRepo, git: &Path, index: Option<&Path>, deadline: Instant) -> Result<IndexRecords, StageError> {
+        parse_index(&repo.stage_command(git, &["ls-files", "--stage", "--debug", "-z"], None, index, MAX_INDEX_REPORT, deadline)?)
+    }
+    struct Captured { bytes: Vec<u8>, mode: String, stamp: StageStamp }
+    fn capture_stage_file(repo: &CommitRepo, path: &str, old_mode: &str, filemode: bool) -> Result<Captured, StageError> {
+        if !stageable_path(path) { return Err(StageError::UnsafePath); }
+        let full = repo.tree.join(path);
+        if full.canonicalize().ok().as_ref() != Some(&full) { return Err(StageError::UnsafePath); }
+        let before = metadata(&full)?.ok_or(StageError::NotTracked)?;
+        if !before.is_file() { return Err(StageError::UnsafePath); }
+        if before.len() > MAX_FILE { return Err(StageError::TooLarge); }
+        #[cfg(unix)] { use std::os::unix::fs::MetadataExt; if before.nlink() != 1 { return Err(StageError::UnsafePath); } }
+        let mut options = std::fs::OpenOptions::new(); options.read(true);
+        #[cfg(target_os = "android")] { use std::os::unix::fs::OpenOptionsExt; options.custom_flags(0x20000 | 0x800); } // O_NOFOLLOW | O_NONBLOCK
+        let mut file = options.open(&full).map_err(|_| StageError::UnsafePath)?;
+        let opened = file.metadata().map_err(|_| StageError::UnsafePath)?;
+        if !opened.is_file() || identity(&before) != identity(&opened) || opened.len()!=before.len() { return Err(StageError::Stale); }
+        let mut bytes = Vec::new();
+        (&mut file).take(MAX_FILE+1).read_to_end(&mut bytes).map_err(|_| CommitError::Failed)?;
+        let after = file.metadata().map_err(|_| StageError::Stale)?;
+        if bytes.len() as u64 > MAX_FILE { return Err(StageError::TooLarge); }
+        if after.len()!=opened.len() || bytes.len() as u64!=after.len() || after.modified().ok()!=opened.modified().ok() || full.canonicalize().ok().as_ref()!=Some(&full) || path_identity(&full, false).ok()!=Some(identity(&after)) { return Err(StageError::Stale); }
+        #[cfg(unix)] { use std::os::unix::fs::MetadataExt; if after.nlink()!=1 || after.mode()!=opened.mode() || after.ctime()!=opened.ctime() || after.ctime_nsec()!=opened.ctime_nsec() { return Err(StageError::Stale); } }
+        #[cfg(unix)] let mode = if filemode { use std::os::unix::fs::MetadataExt; if after.mode() & 0o100 != 0 { "100755" } else { "100644" } } else { old_mode };
+        #[cfg(windows)] let mode = { if filemode { return Err(CommitError::Unsupported.into()); } old_mode };
+        let stamp = StageStamp { id: identity(&after), bytes: after.len(), modified: after.modified().ok(), #[cfg(unix)] ctime: { use std::os::unix::fs::MetadataExt; (after.ctime(),after.ctime_nsec()) } };
+        Ok(Captured { bytes, mode: mode.to_owned(), stamp })
+    }
+    fn stage_snapshot(repo: &CommitRepo, git: &Path, home: &Path, paths: &[String], deadline: Instant) -> Result<(StagePreview, Vec<Captured>, IndexRecords), StageError> {
+        stage_global_attributes(home)?;
+        if paths.is_empty() || paths.len() > MAX_SELECTED { return Err(StageError::Selection); }
+        let unique: std::collections::BTreeSet<_> = paths.iter().collect();
+        if unique.len() != paths.len() { return Err(StageError::Selection); }
+        let (filemode, config_oid) = repo.stage_policy(git, deadline)?;
+        let (branch, parent) = repo.stage_branch(git, deadline)?;
+        let index = repo.meta.join("index");
+        let index_id = path_identity(&index,false)?;
+        let repo_id = path_identity(&repo.meta,true)?;
+        let tree_id = path_identity(&repo.tree,true)?;
+        let bytes = index_bytes(&index)?;
+        let index_oid = repo.raw_hash(git, &bytes, false, deadline)?;
+        let records = read_index_records(repo, git, None, deadline)?;
+        let mut files = Vec::new(); let mut contents = Vec::new(); let mut total = 0usize;
+        for path in unique {
+            if !stageable_path(path) { return Err(StageError::UnsafePath); }
+            repo.tracked_head(git, &parent, path, deadline)?;
+            let old = records.get(path.as_bytes()).ok_or(StageError::NotTracked)?;
+            // Skip-worktree/assume-unchanged/intent-to-add etc are an explicit
+            // Git index intent, not ordinary tracked modifications.
+            if old.flags != "0" || !matches!(old.mode.as_str(), "100644" | "100755") { return Err(StageError::NotTracked); }
+            // Validate and capture the physical tracked file before asking Git
+            // to resolve its attributes, so linked ancestors cannot redirect it.
+            let captured = capture_stage_file(repo, path, &old.mode, filemode)?;
+            repo.raw_attributes(git, path, deadline)?;
+            total += captured.bytes.len(); if total > MAX_STAGE_BYTES { return Err(StageError::TooLarge); }
+            let new_oid = repo.raw_hash(git, &captured.bytes, false, deadline)?;
+            if new_oid == old.oid && captured.mode == old.mode { return Err(StageError::NoChange); }
+            files.push(StageFile { path: path.clone(), old_mode: old.mode.clone(), old_oid: old.oid.clone(), new_mode: captured.mode.clone(), new_oid, stamp: captured.stamp.clone() });
+            contents.push(captured);
+        }
+        if index_bytes(&index)? != bytes || path_identity(&index,false)? != index_id || path_identity(&repo.meta,true)? != repo_id || path_identity(&repo.tree,true)? != tree_id || repo.stage_branch(git, deadline)? != (branch.clone(), parent.clone()) || repo.stage_policy(git, deadline)?.1 != config_oid { return Err(StageError::Stale); }
+        stage_global_attributes(home)?;
+        Ok((StagePreview { branch, parent, files, index_oid, config_oid, index_id, repo_id, tree_id }, contents, records))
+    }
+    pub fn preview_stage(git: &Path, home: &Path, dir: &Path, paths: &[String]) -> Result<StagePreview, StageError> {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let repo = commit_repo(home, dir, deadline)?;
+        stage_snapshot(&repo, git, home, paths, deadline).map(|(preview, _, _)| preview)
+    }
+    // Validate the new index has exactly the approved OID/mode changes and
+    // every unselected entry (including Git debug stat/flag fields) is identical.
+    fn correct_index(before: &IndexRecords, after: &IndexRecords, files: &[StageFile]) -> bool {
+        before.len() == after.len() && before.iter().all(|(path, old)| {
+            let Some(new) = after.get(path) else { return false; };
+            if let Some(file) = files.iter().find(|f| f.path.as_bytes() == path) {
+                new.mode == file.new_mode && new.oid == file.new_oid && new.flags == "0"
+            } else { new == old }
+        })
+    }
+    // The approved branch/HEAD are locked by a *verify-only* prepared Git
+    // transaction; never commit this ref transaction. The index is the only
+    // published change. Reuse the same bounded protocol and real Git locks.
+    fn verify_stage_refs(repo: &CommitRepo, git: &Path, snapshot: &StagePreview, deadline: Instant,
+        apply: impl FnOnce(&dyn Fn() -> bool) -> Result<(), StageError>) -> Result<(), StageError> {
+        use std::{io::Write, sync::mpsc};
+        let head_lock = repo.meta.join("HEAD.lock");
+        let branch_lock = repo.meta.join(format!("{}.lock", snapshot.branch));
+        if metadata(&head_lock)?.is_some() || metadata(&branch_lock)?.is_some() { return Err(CommitError::Busy.into()); }
+        if Instant::now() >= deadline { return Err(CommitError::Busy.into()); }
+        let git_dir = format!("--git-dir={}", git_path(&repo.meta)?);
+        let worktree = format!("--work-tree={}", git_path(&repo.tree)?);
+        let argv = [git_dir.as_str(), worktree.as_str(), "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "update-ref", "--no-deref", "--stdin", "-z"];
+        let mut cmd = git_command(git, &repo.tree, &git_path(&repo.meta)?, &git_path(&repo.objects)?, &argv.iter().map(OsStr::new).collect::<Vec<_>>(), None)?;
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| CommitError::Unavailable)?;
+        let (Some(mut input), Some(mut output)) = (child.stdin.take(), child.stdout.take()) else { let _ = child.kill(); let _ = child.wait(); return Err(CommitError::Failed.into()); };
+        let (send, receive) = mpsc::channel::<Vec<u8>>();
+        let reader = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let mut line = Vec::new(); loop {
+                    let mut byte = [0u8;1]; if output.read_exact(&mut byte).is_err() { return; }
+                    if byte[0] == b'\n' { break; } if line.len() >= 128 { return; } line.push(byte[0]);
+                }
+                if send.send(line).is_err() { return; }
+            }
+        });
+        let ack = |want: &[u8]| -> Result<(), StageError> {
+            let line = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| CommitError::Busy)?;
+            if line.strip_suffix(b"\r").unwrap_or(&line) != want { return Err(CommitError::Failed.into()); }
+            Ok(())
+        };
+        let attempt = (|| {
+            let request = format!("start\0verify {}\0{}\0prepare\0", snapshot.branch, snapshot.parent);
+            input.write_all(request.as_bytes()).map_err(|_| CommitError::Failed)?;
+            ack(b"start: ok")?; ack(b"prepare: ok")?;
+            let head_id = path_identity(&head_lock, false).map_err(|_| StageError::Stale)?;
+            let branch_id = path_identity(&branch_lock, false).map_err(|_| StageError::Stale)?;
+            let expected = format!("ref: {}", snapshot.branch);
+            let held = || Instant::now() < deadline && path_identity(&head_lock,false).ok()==Some(head_id) && path_identity(&branch_lock,false).ok()==Some(branch_id)
+                && small_text(&repo.meta.join("HEAD")).ok().flatten().is_some_and(|v| v.strip_suffix('\n')==Some(expected.as_str())) && direct_ref_matches(&repo.meta,&snapshot.branch,&snapshot.parent);
+            if !held() { return Err(StageError::Stale); }
+            apply(&held)
+        })();
+        // A verify-only transaction is always aborted, never writes refs.
+        let aborted = input.write_all(b"abort\0").is_ok() && ack(b"abort: ok").is_ok();
+        drop(input);
+        let end = Instant::now() + Duration::from_secs(2);
+        let exited = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(), Ok(None) if Instant::now()<end => std::thread::sleep(Duration::from_millis(20)),
+                _ => { let _=child.kill(); let _=child.wait(); break false; }
+            }
+        };
+        drop(receive); let _=reader.join();
+        if attempt.is_ok() && (!aborted || !exited) { return Err(StageError::Uncertain); }
+        attempt
+    }
+    struct StageLock { path: PathBuf, file: std::fs::File, expected: Vec<u8>, installed: bool }
+    impl StageLock {
+        fn owns(&self) -> bool {
+            self.file.metadata().ok().is_some_and(|m| path_identity(&self.path,false).ok()==Some(identity(&m))) && index_bytes(&self.path).ok().as_deref()==Some(&self.expected)
+        }
+        // Every ordinary return after exclusive creation goes through here.
+        // A partial write or replacement can invalidate ownership. Never
+        // unlink an uncertain lock, and report it distinctly to the user.
+        fn finish<T>(self, result: Result<T,StageError>) -> Result<T,StageError> {
+            if self.installed { return result; }
+            match metadata(&self.path) {
+                Ok(None) => result,
+                Ok(Some(_)) if self.owns() && std::fs::remove_file(&self.path).is_ok() => result,
+                _ => Err(StageError::LockCleanupUncertain),
+            }
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum StageStep { IndexLocked, BeforeRefVerification, Prepared, BeforeInstall }
+    pub fn stage_selected(git: &Path, home: &Path, dir: &Path, request: &StagePreview) -> Result<usize, StageError> {
+        stage_selected_with(git, home, dir, request, |_,_| Ok(()))
+    }
+    pub(super) fn stage_selected_with(git: &Path, home: &Path, dir: &Path, request: &StagePreview, mut barrier: impl FnMut(StageStep,&Path)->Result<(),StageError>) -> Result<usize, StageError> {
+        use std::{io::{Write,Seek,SeekFrom}, sync::atomic::{AtomicU64,Ordering}, time::{SystemTime,UNIX_EPOCH}};
+        let deadline = Instant::now() + Duration::from_secs(45);
+        stage_global_attributes(home)?;
+        let repo = commit_repo(home,dir,deadline)?;
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let nonce = format!("{}-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| CommitError::Failed)?.as_nanos(),NONCE.fetch_add(1,Ordering::Relaxed));
+        let lock_path = repo.meta.join("index.lock");
+        let mut file = std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&lock_path).map_err(|_| CommitError::Busy)?;
+        let expected = format!("ocm-stage-{nonce}").into_bytes();
+        let write = file.write_all(&expected);
+        let mut lock = StageLock { path:lock_path, file, expected, installed:false };
+        let result = (|| {
+            write.map_err(|_| CommitError::Failed)?;
+            barrier(StageStep::IndexLocked,&lock.path)?;
+            if !lock.owns() { return Err(StageError::Stale); }
+            let index = repo.meta.join("index");
+            let original = index_bytes(&index)?;
+            let paths: Vec<_> = request.files.iter().map(|f| f.path.clone()).collect();
+            let (snapshot, contents, before) = stage_snapshot(&repo,git,home,&paths,deadline).map_err(|e| if matches!(e,StageError::NoChange|StageError::NotTracked) { StageError::Stale } else { e })?;
+            if &snapshot!=request || index_bytes(&index)?!=original { return Err(StageError::Stale); }
+            let mut temp = TempIndex::create(repo.meta.join(format!("ocm-stage-index-{nonce}")))?;
+            let mut output = std::fs::OpenOptions::new().create_new(true).write(true).open(&temp.path).map_err(|_| CommitError::Busy)?;
+            let written=output.write_all(&original); drop(output); temp.adopt_index()?; written.map_err(|_| CommitError::Failed)?;
+            let mut updates=Vec::new();
+            for (f,data) in snapshot.files.iter().zip(contents) {
+                let oid=repo.raw_hash(git,&data.bytes,true,deadline)?;
+                if oid!=f.new_oid { return Err(StageError::Stale); }
+                updates.extend_from_slice(format!("{} {}\t{}\0",f.new_mode,f.new_oid,f.path).as_bytes());
+            }
+            repo.stage_command(git,&["update-index","-z","--index-info"],Some(&updates),Some(&temp.path),LIMIT,deadline)?;
+            temp.adopt_index()?;
+            let after=read_index_records(&repo,git,Some(&temp.path),deadline)?;
+            if !correct_index(&before,&after,&snapshot.files) || !temp.owns_index() { return Err(StageError::Stale); }
+            let replacement=index_bytes(&temp.path)?;
+            barrier(StageStep::BeforeRefVerification,&temp.path)?;
+            if !temp.owns_index() || !lock.owns() || index_bytes(&index)?!=original { return Err(StageError::Stale); }
+            verify_stage_refs(&repo,git,&snapshot,deadline,|held| {
+                barrier(StageStep::Prepared,&repo.meta)?;
+                let fresh=commit_repo(home,dir,deadline)?;
+                let (now,_,_) = stage_snapshot(&fresh,git,home,&paths,deadline).map_err(|e| if matches!(e,StageError::NoChange|StageError::NotTracked) { StageError::Stale } else { e })?;
+                if fresh.meta!=repo.meta || now!=snapshot || !held() || !lock.owns() || !temp.owns_index() || index_bytes(&index)?!=original { return Err(StageError::Stale); }
+                // Git's index.lock convention: fill the exclusively-owned lock,
+                // fsync, then atomic rename over the old index. The worktree is
+                // never opened for writing, and the verify-only refs stay locked.
+                lock.file.seek(SeekFrom::Start(0)).map_err(|_| CommitError::Failed)?;
+                lock.file.set_len(0).map_err(|_| CommitError::Failed)?;
+                lock.file.write_all(&replacement).map_err(|_| CommitError::Failed)?;
+                lock.expected=replacement;
+                lock.file.sync_all().map_err(|_| CommitError::Failed)?;
+                barrier(StageStep::BeforeInstall,&lock.path)?;
+                // File content may have changed even while ordinary Git writers
+                // are excluded. Compare the approved blob/mode once more just
+                // before publication. No later file bytes are ever staged.
+                let (last,_,_) = stage_snapshot(&fresh,git,home,&paths,deadline).map_err(|e| if matches!(e,StageError::NoChange|StageError::NotTracked) { StageError::Stale } else { e })?;
+                if last!=snapshot || !held() || !lock.owns() || index_bytes(&index)?!=original { return Err(StageError::Stale); }
+                std::fs::rename(&lock.path,&index).map_err(|_| CommitError::Failed)?;
+                lock.installed=true;
+                if index_bytes(&index).ok().as_deref()!=Some(&lock.expected) { return Err(StageError::Uncertain); }
+                Ok(())
+            })?;
+            Ok(snapshot.files.len())
+        })();
+        lock.finish(result)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Vec<Commit>, HistoryError> {
@@ -943,20 +1391,20 @@ pub fn commit_button<H: ReviewHost + 'static>(host: &H, p: &Pal, sid: &str) -> O
     let open = state.for_session(sid, &base, &dir).is_some();
     if !open && commit_target(host, sid).is_none() { return None; }
     let label = if open { wording("Вернуться к изменениям", "Back to changes") } else { wording("Коммит из индекса", "Commit staged changes") };
-    let disabled = state.busy();
+    let disabled = state.busy() || host.review().git_stage.busy();
     let sid = sid.to_owned();
     Some(row().key("android-git-commit-button").w_full().min_h(44.0).center().px(8.0)
         .role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled)
         .focus_default(p).hover(p.hover).press(p.pressed)
         .child(text(label).font(UI_MED).color(p.text).wrap())
         .on_press(move |s: &mut H, tx: &mut Tx| {
-            if commit_here(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_commit.busy() { return; }
+            if commit_here(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_commit.busy() || s.review().git_stage.busy() { return; }
             if s.review().git_commit.for_session(&sid, &base, &dir).is_some() {
                 s.review_mut().git_commit.open = None;
                 s.review_mut().git_commit.edit = rune::TextEdit::default();
                 tx.instant(); return;
             }
-            if commit_target(s, &sid) != Some((base.clone(), dir.clone())) { return; }
+            if commit_target(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_stage.busy() { return; }
             let queue = s.server_jobs_token();
             let state = &mut s.review_mut().git_commit;
             state.next = state.next.wrapping_add(1);
@@ -1001,7 +1449,7 @@ pub fn commit_panel<H: ReviewHost + 'static>(host: &H, p: &Pal, sid: &str) -> Op
                 .selection_style(p.field_selection).on_edit(|s: &mut H| &mut s.review_mut().git_commit.edit)
                 .build(&opencode_ui::palette::kit(p)).key("android-git-commit-message");
             let confirm = wording("Создать локальный коммит", "Create local commit");
-            let disabled = state.edit.preedit().is_some() || !history_reader::valid_message(&state.edit.text) || commit_target(host, sid).is_none();
+            let disabled = state.edit.preedit().is_some() || !history_reader::valid_message(&state.edit.text) || commit_target(host, sid).is_none() || host.review().git_stage.busy();
             let sid = sid.to_owned(); let generation = open.generation;
             list = list.child(text(label).font(UI_MED).color(p.text)).child(input)
                 .child(text(wording("Одна строка, не больше 240 байт UTF-8", "One line, at most 240 UTF-8 bytes")).font(UI).color(p.muted).wrap())
@@ -1010,7 +1458,7 @@ pub fn commit_panel<H: ReviewHost + 'static>(host: &H, p: &Pal, sid: &str) -> Op
                     .focus_default(p).hover(p.hover).press(p.pressed)
                     .child(text(confirm).font(UI_MED).color(p.text).wrap())
                     .on_press(move |s: &mut H, tx: &mut Tx| {
-                        if commit_target(s, &sid) != Some((base.clone(), dir.clone())) { return; }
+                        if commit_target(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_stage.busy() { return; }
                         let state = &s.review().git_commit;
                         let Some(open) = state.for_session(&sid, &base, &dir).filter(|o| o.generation == generation) else { return; };
                         let CommitPhase::Ready(preview) = &open.phase else { return; };
@@ -1048,6 +1496,192 @@ pub(super) fn commit_completed(host: &mut dyn ReviewHost, sid: &str, base: &str,
             super::note_branch_updated(host, dir, None);
             super::refresh(host, sid);
         }
+    }
+    tx.instant();
+}
+
+// Explicit, two-step tracked-only staging. Opening the panel takes existing
+// Review metadata only; no file is selected or inspected for staging until
+// the person selects exact paths and asks for a preview.
+#[derive(Hash)]
+enum StagePhase {
+    Choosing { candidates: Vec<String>, selected: std::collections::BTreeSet<String>, truncated: bool },
+    Loading, Ready(StagePreview), Running, Done(Result<usize, StageError>), Failed(StageError),
+}
+struct StageOpen { sid: String, base: String, dir: String, generation: u64, phase: StagePhase, queue: Option<std::sync::Weak<()>> }
+impl StageOpen {
+    fn alive(&self) -> bool { self.queue.as_ref().is_none_or(|q| q.strong_count()>0) }
+    fn matches(&self,sid:&str,base:&str,dir:&str)->bool { self.sid==sid&&self.base==base&&self.dir==dir }
+}
+#[derive(Default)]
+pub struct StageUi { next:u64, open:Option<StageOpen> }
+impl std::hash::Hash for StageUi {
+    fn hash<H:std::hash::Hasher>(&self,h:&mut H) {
+        use std::hash::Hash;
+        self.next.hash(h);
+        self.open.as_ref().map(|o|(&o.sid,&o.base,&o.dir,o.generation,&o.phase,o.alive())).hash(h);
+    }
+}
+impl StageUi {
+    fn for_session(&self,sid:&str,base:&str,dir:&str)->Option<&StageOpen>{self.open.as_ref().filter(|o|o.matches(sid,base,dir))}
+    fn busy(&self)->bool {self.open.as_ref().is_some_and(|o|matches!(o.phase,StagePhase::Running)&&o.alive())}
+}
+pub fn read_stage_preview(server:&opencode_kit::client::Server,base:&str,dir:&str,selection:&StageSelection)->Result<StagePreview,StageError>{
+    let (git,home)=commit_paths(server,base)?;
+    history_reader::preview_stage(&git,&home,std::path::Path::new(dir),&selection.paths)
+}
+pub fn write_stage(server:&opencode_kit::client::Server,base:&str,dir:&str,request:&StagePreview)->Result<usize,StageError>{
+    let (git,home)=commit_paths(server,base)?;
+    history_reader::stage_selected(&git,&home,std::path::Path::new(dir),request)
+}
+fn stage_error(error:&StageError)->&'static str {
+    match error {
+        StageError::Selection => wording("Выберите от одного до двадцати файлов.","Select one to twenty files."),
+        StageError::UnsafePath => wording("Небезопасный путь или имя с вероятными секретами. Ничего не добавлено.","Unsafe path or likely secret filename. Nothing staged."),
+        StageError::NotTracked => wording("Поддерживаются только обычные файлы, уже отслеживаемые в текущей ветке, без специальных флагов индекса.","Only regular files already tracked in the current branch, without special index flags, are supported."),
+        StageError::Conversion => wording("Git требует преобразования содержимого или фильтр. Панель не выполняет фильтры; используйте терминал.","Git content conversion or a filter is required. This panel never runs filters; use the terminal."),
+        StageError::NoChange => wording("Один из выбранных файлов уже полностью в индексе. Вернитесь и обновите выбор.","A selected file is already fully staged. Go back and review your selection."),
+        StageError::Stale => wording("Файлы, индекс или ветка изменились. Проверьте выбор ещё раз.","Files, index or branch changed. Review your selection again."),
+        StageError::TooLarge => wording("Выбранные данные или индекс слишком велики для этой панели.","The selection or index is too large for this panel."),
+        StageError::Uncertain => wording("Результат добавления неизвестен. Сначала проверьте индекс; не повторяйте вслепую.","Staging outcome is unknown. Check the index before retrying."),
+        StageError::LockCleanupUncertain => wording("Не удалось проверить или удалить index.lock. Неопределённый файл оставлен без изменений. Проверьте блокировку Git перед повтором.","Could not verify or remove index.lock. An uncertain lock was left in place. Check the Git lock before retrying."),
+        StageError::Guard(CommitError::Outside) => wording("Добавление доступно только в локальном проекте OpenCode.","Staging is available only in a local OpenCode project."),
+        StageError::Guard(CommitError::Unsupported) => wording("Обычный локальный Git с безопасной конфигурацией обязателен. Особые хуки, подписи и незавершённые операции не поддерживаются.","An ordinary local Git repo with supported configuration is required. Special hooks, signing and unfinished operations are not supported."),
+        StageError::Guard(CommitError::Failed) => wording("Не удалось добавить файлы в индекс. Проверьте состояние Git.","Could not stage files. Check Git status."),
+        StageError::Guard(CommitError::NoStaged) => wording("Индекс Git недоступен.","Git index is unavailable."),
+        StageError::Guard(error) => commit_error(error),
+    }
+}
+fn stage_target(host:&dyn ReviewHost,sid:&str)->Option<(String,String)> {
+    if !host.android_stage_target_active(sid) { return None; }
+    commit_target(host,sid)
+}
+fn stage_candidates(host:&dyn ReviewHost,sid:&str,base:&str)->(Vec<String>,bool){
+    use rune_kit::diff::FileStatus;
+    const MAX_CANDIDATES:usize=120;
+    let mut candidates=std::collections::BTreeSet::new();
+    let mut truncated=false;
+    if let Some(review)=host.review().session_for(sid,Some(base)){
+        for meta in review.meta.iter(){
+            if meta.status!=FileStatus::Modified || !history_reader::stageable_path(&meta.path){continue;}
+            if !candidates.contains(&meta.path) && candidates.len()>=MAX_CANDIDATES { truncated=true; break; }
+            candidates.insert(meta.path.clone());
+        }
+    }
+    (candidates.into_iter().collect(),truncated)
+}
+pub fn stage_button<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
+    if !host.android_stage_target_active(sid) { return None; }
+    let (base,dir)=commit_here(host,sid)?;
+    let state=&host.review().git_stage;
+    let open=state.for_session(sid,&base,&dir).is_some();
+    if !open&&stage_target(host,sid).is_none(){return None;}
+    let disabled=state.busy()||host.review().git_commit.busy();
+    let label=if open{wording("Вернуться к изменениям","Back to changes")}else{wording("Выбрать файлы для индекса","Stage tracked files")};
+    let sid=sid.to_owned();
+    Some(row().key("android-git-stage-button").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed)
+        .child(text(label).font(UI_MED).color(p.text).wrap())
+        .on_press(move|s:&mut H,tx:&mut Tx|{
+            if !s.android_stage_target_active(&sid)||commit_here(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_stage.busy()||s.review().git_commit.busy(){return;}
+            if s.review().git_stage.for_session(&sid,&base,&dir).is_some(){s.review_mut().git_stage.open=None;tx.instant();return;}
+            if stage_target(s,&sid)!=Some((base.clone(),dir.clone())){return;}
+            let (candidates,truncated)=stage_candidates(s,&sid,&base);
+            let state=&mut s.review_mut().git_stage;state.next=state.next.wrapping_add(1);
+            state.open=Some(StageOpen{sid:sid.clone(),base:base.clone(),dir:dir.clone(),generation:state.next,phase:StagePhase::Choosing{candidates,selected:Default::default(),truncated},queue:None});
+            tx.instant();
+        }))
+}
+pub fn stage_panel<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
+    use opencode_ui::scroller::{Bar,scroller};
+    if !host.android_stage_target_active(sid) { return None; }
+    let (base,dir)=commit_here(host,sid)?;
+    let open=host.review().git_stage.for_session(sid,&base,&dir)?;
+    let mut list=col().key("android-git-stage-list").w_full().min_w(0.0).gap(10.0).px(12.0).py(10.0)
+        .child(text(wording("Только отслеживаемые файлы","Tracked files only")).font(UI_MED).color(p.text).wrap())
+        .child(text(dir.clone()).font(UI).color(p.muted).wrap_anywhere());
+    match &open.phase{
+        StagePhase::Choosing{candidates,selected,truncated}=>{
+            list=list.child(text(wording("Выберите конкретные изменённые файлы. Новые файлы и известные имена секретов исключены. Просмотрите содержимое: секрет может находиться в любом файле.","Choose specific modified files. New files and known secret filenames are excluded. Review content: secrets can exist in any file.")).font(UI).color(p.muted).wrap());
+            if candidates.is_empty(){list=list.child(text(wording("Нет обычных изменённых файлов в списке.","No eligible modified files in this list.")).font(UI).color(p.muted).wrap());}
+            if *truncated{list=list.child(text(wording("Первые 120 кандидатов; для остальных используйте терминал.","First 120 candidates; use the terminal for others.")).font(UI).color(p.muted).wrap());}
+            for path in candidates{
+                let selected_now=selected.contains(path);
+                let disabled=!selected_now&&selected.len()>=20;
+                let label=format!("{} {}",wording(if selected_now{"Снять выбор"}else{"Выбрать"},if selected_now{"Deselect"}else{"Select"}),path);
+                let target=path.clone(); let sid=sid.to_owned();let base=base.clone();let dir=dir.clone();let generation=open.generation;
+                list=list.child(row().key(format!("stage-file:{path}")).gap(8.0).w_full().min_w(0.0).min_h(44.0).px(6.0).center_y().role("button").label(label).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed)
+                    .child(text(if selected_now{"✓"}else{"□"}).font(UI_MED).color(if selected_now{p.success}else{p.muted}))
+                    .child(text(path.clone()).font(UI).color(p.text).wrap_anywhere().grow(1.0).min_w(0.0))
+                    .on_press(move|s:&mut H,tx:&mut Tx|{
+                        if stage_target(s,&sid)!=Some((base.clone(),dir.clone())){return;}
+                        let state=&mut s.review_mut().git_stage;
+                        let Some(open)=state.open.as_mut().filter(|o|o.matches(&sid,&base,&dir)&&o.generation==generation)else{return;};
+                        let StagePhase::Choosing{candidates,selected,..}=&mut open.phase else{return;};
+                        if !candidates.contains(&target){return;}
+                        if !selected.remove(&target)&&selected.len()<20{selected.insert(target.clone());}
+                        tx.instant();
+                    }));
+            }
+            let label=wording("Проверить выбранные файлы","Review selected files");
+            let disabled=selected.is_empty()||stage_target(host,sid).is_none()||host.review().git_commit.busy();
+            let sid=sid.to_owned();let generation=open.generation;
+            list=list.child(text(format!("{}: {}/20",wording("Выбрано","Selected"),selected.len())).font(UI).color(p.muted))
+                .child(row().key("android-git-stage-review").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed).child(text(label).font(UI_MED).color(p.text).wrap())
+                    .on_press(move|s:&mut H,tx:&mut Tx|{
+                        if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_commit.busy(){return;}
+                        let Some(open)=s.review().git_stage.for_session(&sid,&base,&dir).filter(|o|o.generation==generation)else{return;};
+                        let StagePhase::Choosing{selected,..}=&open.phase else{return;};
+                        if selected.is_empty()||selected.len()>20{return;}
+                        let selection=StageSelection{paths:selected.iter().cloned().collect()};
+                        let queue=s.server_jobs_token();
+                        if let Some(open)=&mut s.review_mut().git_stage.open{open.phase=StagePhase::Loading;open.queue=queue;}
+                        s.spawn_job(ReviewJob::PreviewGitStage{session_id:sid.clone(),base:base.clone(),dir:dir.clone(),generation,selection});tx.instant();
+                    }));
+        }
+        StagePhase::Loading if open.alive()=>list=list.child(text(wording("Проверяю содержимое и индекс…","Checking current content and index…")).font(UI).color(p.muted).wrap()),
+        StagePhase::Running if open.alive()=>list=list.child(text(wording("Добавляю выбранные файлы…","Staging selected files…")).font(UI).color(p.muted).wrap()),
+        StagePhase::Loading|StagePhase::Running=>list=list.child(text(stage_error(&StageError::Uncertain)).font(UI).color(p.danger).wrap()),
+        StagePhase::Failed(error)|StagePhase::Done(Err(error))=>list=list.child(text(stage_error(error)).font(UI).color(p.danger).wrap()),
+        StagePhase::Done(Ok(count))=>list=list.child(text(format!("{}: {}",wording("Добавлено файлов","Files staged"),count)).font(UI_MED).color(p.text).wrap()).child(text(wording("Можно создать коммит из индекса.","You can now commit the staged changes.")).font(UI).color(p.muted).wrap()),
+        StagePhase::Ready(preview)=>{
+            list=list.child(text(format!("{}: {}",wording("Ветка","Branch"),preview.branch.strip_prefix("refs/heads/").unwrap_or(&preview.branch))).font(UI_MED).color(p.text).wrap_anywhere())
+                .child(text(format!("{}: {}",wording("Родительский коммит","Parent commit"),preview.parent)).font(UI).color(p.muted).wrap_anywhere())
+                .child(text(wording("В индекс попадёт всё текущее содержимое выбранных файлов, включая ещё не добавленные части. Остальные файлы и рабочая папка не изменятся. Проверьте секреты. Показаны режимы и ID объектов, а не содержимое.","Staging includes all current content of selected files, including unstaged hunks. Other files and the working tree remain unchanged. Review secrets. Modes and object IDs are shown, not content.")).font(UI).color(p.muted).wrap());
+            for f in &preview.files{
+                let detail=format!("{} {}… → {} {}…",f.old_mode,&f.old_oid[..12],f.new_mode,&f.new_oid[..12]);
+                list=list.child(col().w_full().min_w(0.0).gap(3.0).label(format!("{}: {} {} → {} {}",f.path,f.old_mode,f.old_oid,f.new_mode,f.new_oid))
+                    .child(text(f.path.clone()).font(UI_MED).color(p.text).wrap_anywhere()).child(text(detail).font(UI).color(p.muted).wrap_anywhere()));
+            }
+            let label=wording("Добавить выбранные файлы в индекс","Stage selected files");
+            let disabled=stage_target(host,sid).is_none()||host.review().git_commit.busy();
+            let sid=sid.to_owned();let generation=open.generation;
+            list=list.child(row().key("android-git-stage-confirm").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed).child(text(label).font(UI_MED).color(p.text).wrap())
+                .on_press(move|s:&mut H,tx:&mut Tx|{
+                    if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_commit.busy(){return;}
+                    let Some(open)=s.review().git_stage.for_session(&sid,&base,&dir).filter(|o|o.generation==generation)else{return;};
+                    let StagePhase::Ready(preview)=&open.phase else{return;};
+                    let request=preview.clone();let queue=s.server_jobs_token();
+                    if let Some(open)=&mut s.review_mut().git_stage.open{open.phase=StagePhase::Running;open.queue=queue;}
+                    s.spawn_job(ReviewJob::StageTrackedFiles{session_id:sid.clone(),base:base.clone(),dir:dir.clone(),generation,request});tx.instant();
+                }));
+        }
+    }
+    Some(scroller("android-git-stage-scroll").bar(Bar::MenuScroll).build::<H>(p,col().w_full().grow(1.0).min_h(0.0),list))
+}
+pub(super) fn stage_preview_completed(host:&mut dyn ReviewHost,sid:&str,base:&str,dir:&str,generation:u64,result:Result<StagePreview,StageError>,tx:&mut Tx){
+    let Some(open)=&mut host.review_mut().git_stage.open else{return;};
+    if !open.matches(sid,base,dir)||open.generation!=generation||!matches!(open.phase,StagePhase::Loading){return;}
+    open.phase=match result{Ok(preview)=>StagePhase::Ready(preview),Err(error)=>StagePhase::Failed(error)};tx.instant();
+}
+pub(super) fn stage_completed(host:&mut dyn ReviewHost,sid:&str,base:&str,dir:&str,generation:u64,result:Result<usize,StageError>,tx:&mut Tx){
+    let success=result.is_ok();
+    let Some(open)=&mut host.review_mut().git_stage.open else{return;};
+    if !open.matches(sid,base,dir)||open.generation!=generation||!matches!(open.phase,StagePhase::Running){return;}
+    open.phase=StagePhase::Done(result);
+    if success {
+        let commit=&mut host.review_mut().git_commit;
+        if commit.open.as_ref().is_some_and(|o|o.base==base&&o.dir==dir)&&!commit.busy(){commit.open=None;commit.edit=rune::TextEdit::default();}
+        if commit_here(host,sid)==Some((base.to_owned(),dir.to_owned())){super::note_branch_updated(host,dir,None);super::refresh(host,sid);}
     }
     tx.instant();
 }

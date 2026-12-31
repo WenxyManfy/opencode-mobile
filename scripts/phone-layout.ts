@@ -740,7 +740,7 @@ $&`,
     ],
   ])
   patch("apps/desktop/src/surfaces/review/mod.rs", [
-    ["impl ReviewHost for App {", "$&\n    fn narrow_review(&self) -> bool { self.narrow() }\n    fn android_git_writable(&self) -> bool { self.can_write() }"],
+    ["impl ReviewHost for App {", "$&\n    fn narrow_review(&self) -> bool { self.narrow() }\n    fn android_git_writable(&self) -> bool { self.can_write() }\n    fn android_stage_target_active(&self, sid: &str) -> bool { self.active_session_id() == Some(sid) }"],
     [
       "self.composer.focused = saved_focus.0;",
       "self.composer.focused = saved_focus.0 && !(self.narrow() && self.narrow_view() == REVIEW_KEY);",
@@ -785,18 +785,18 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
   ])
   // Keep Desktop's source picker, diff renderer, asynchronous Review jobs and translations.
   patch("features/review/src/lib.rs", [
-    ["pub trait ReviewHost: opencode_kernel::AppEnv {", "$&\n    fn narrow_review(&self) -> bool;\n    fn android_git_writable(&self) -> bool { false }"],
+    ["pub trait ReviewHost: opencode_kernel::AppEnv {", "$&\n    fn narrow_review(&self) -> bool;\n    fn android_git_writable(&self) -> bool { false }\n    fn android_stage_target_active(&self, _sid: &str) -> bool { false }"],
     ["pub mod mobile;", `$&\npub mod android_git {\n${view("git")}\n}`],
-    ["pub struct ReviewPane {", "$&\n    pub git_init: android_git::State,\n    pub git_history: android_git::History,\n    pub git_commit: android_git::CommitUi,"],
-    ["sessions: HashMap::new(), empty_diffs:", "git_init: android_git::State::Ready, git_history: android_git::History::default(), git_commit: android_git::CommitUi::default(), $&"],
-    ["pub enum ReviewJob {", "$&\n    CreateGit { session_id: String, base: String, dir: String },\n    ReadGitHistory { session_id: String, base: String, dir: String, generation: u64 },\n    PreviewGitCommit { session_id: String, base: String, dir: String, generation: u64 },\n    CommitStaged { session_id: String, base: String, dir: String, generation: u64, request: android_git::CommitRequest },"],
+    ["pub struct ReviewPane {", "$&\n    pub git_init: android_git::State,\n    pub git_history: android_git::History,\n    pub git_commit: android_git::CommitUi,\n    pub git_stage: android_git::StageUi,"],
+    ["sessions: HashMap::new(), empty_diffs:", "git_init: android_git::State::Ready, git_history: android_git::History::default(), git_commit: android_git::CommitUi::default(), git_stage: android_git::StageUi::default(), $&"],
+    ["pub enum ReviewJob {", "$&\n    CreateGit { session_id: String, base: String, dir: String },\n    ReadGitHistory { session_id: String, base: String, dir: String, generation: u64 },\n    PreviewGitCommit { session_id: String, base: String, dir: String, generation: u64 },\n    CommitStaged { session_id: String, base: String, dir: String, generation: u64, request: android_git::CommitRequest },\n    PreviewGitStage { session_id: String, base: String, dir: String, generation: u64, selection: android_git::StageSelection },\n    StageTrackedFiles { session_id: String, base: String, dir: String, generation: u64, request: android_git::StagePreview },"],
     [
       "pub enum ReviewReply {",
-      "$&\n    CreatedGit { session_id: String, base: String, dir: String, result: Option<Result<(), WireError>> },\n    GitHistory { session_id: String, base: String, dir: String, generation: u64, result: Result<Vec<android_git::Commit>, android_git::HistoryError> },\n    GitCommitPreview { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::CommitPreview, android_git::CommitError> },\n    GitCommitted { session_id: String, base: String, dir: String, generation: u64, result: Result<String, android_git::CommitError> },",
+      "$&\n    CreatedGit { session_id: String, base: String, dir: String, result: Option<Result<(), WireError>> },\n    GitHistory { session_id: String, base: String, dir: String, generation: u64, result: Result<Vec<android_git::Commit>, android_git::HistoryError> },\n    GitCommitPreview { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::CommitPreview, android_git::CommitError> },\n    GitCommitted { session_id: String, base: String, dir: String, generation: u64, result: Result<String, android_git::CommitError> },\n    GitStagePreview { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::StagePreview, android_git::StageError> },\n    GitStaged { session_id: String, base: String, dir: String, generation: u64, result: Result<usize, android_git::StageError> },",
     ],
     [
       "Self::FolderLoaded { session_id, server_base, path, mode, generation, result } => f",
-      'Self::CreatedGit { .. } => f.write_str("CreatedGit"),\n            Self::GitHistory { .. } => f.write_str("GitHistory"),\n            Self::GitCommitPreview { .. } => f.write_str("GitCommitPreview"),\n            Self::GitCommitted { .. } => f.write_str("GitCommitted"),\n            $&',
+      'Self::CreatedGit { .. } => f.write_str("CreatedGit"),\n            Self::GitHistory { .. } => f.write_str("GitHistory"),\n            Self::GitCommitPreview { .. } => f.write_str("GitCommitPreview"),\n            Self::GitCommitted { .. } => f.write_str("GitCommitted"),\n            Self::GitStagePreview { .. } => f.write_str("GitStagePreview"),\n            Self::GitStaged { .. } => f.write_str("GitStaged"),\n            $&',
     ],
   ])
   patch("features/review/src/engine.rs", [
@@ -819,6 +819,14 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
         ReviewJob::CommitStaged { session_id, base, dir, generation, request } => {
             let result = crate::android_git::write_commit(server, &base, &dir, &request);
             ReviewReply::GitCommitted { session_id, base, dir, generation, result }
+        }
+        ReviewJob::PreviewGitStage { session_id, base, dir, generation, selection } => {
+            let result = crate::android_git::read_stage_preview(server, &base, &dir, &selection);
+            ReviewReply::GitStagePreview { session_id, base, dir, generation, result }
+        }
+        ReviewJob::StageTrackedFiles { session_id, base, dir, generation, request } => {
+            let result = crate::android_git::write_stage(server, &base, &dir, &request);
+            ReviewReply::GitStaged { session_id, base, dir, generation, result }
         }`,
     ],
     [
@@ -835,6 +843,12 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
         }
         ReviewReply::GitCommitted { session_id, base, dir, generation, result } => {
             crate::android_git::commit_completed(host, &session_id, &base, &dir, generation, result, tx);
+        }
+        ReviewReply::GitStagePreview { session_id, base, dir, generation, result } => {
+            crate::android_git::stage_preview_completed(host, &session_id, &base, &dir, generation, result, tx);
+        }
+        ReviewReply::GitStaged { session_id, base, dir, generation, result } => {
+            crate::android_git::stage_completed(host, &session_id, &base, &dir, generation, result, tx);
         }`,
     ],
   ])
@@ -843,7 +857,11 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
     // History is its own bounded view; avoid building the virtual diff list (and its diff-only controls) while it is open.
     [
       "let (adds, dels) = sr.totals();",
-      `if let Some(commit) = crate::android_git::commit_panel(s, p, id)
+      `if let Some(stage) = crate::android_git::stage_panel(s, p, id)
+        && let Some(back) = crate::android_git::stage_button(s, p, id) {
+        return view_frame(p, col().w_full().child(back), stage);
+    }
+    if let Some(commit) = crate::android_git::commit_panel(s, p, id)
         && let Some(back) = crate::android_git::commit_button(s, p, id) {
         return view_frame(p, col().w_full().child(back), commit);
     }
@@ -857,6 +875,9 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
       "view_frame(p, head, body)",
       `if let Some(history_button) = crate::android_git::history_button(s, p, id) {
         let mut controls = col().w_full().child(head).child(history_button);
+        if let Some(stage_button) = crate::android_git::stage_button(s, p, id) {
+            controls = controls.child(stage_button);
+        }
         if let Some(commit_button) = crate::android_git::commit_button(s, p, id) {
             controls = controls.child(commit_button);
         }
@@ -919,7 +940,7 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
   patch("apps/desktop/src/plugin_host/native/diff/versions.rs", [
     [
       /(pub\(crate\) fn (?:narrow|view)_version_impl\(app: &App, session: &str\) -> u64 \{\s*let mut h = std::hash::DefaultHasher::new\(\);)/g,
-      "$&\n    app.kernel.slots.get(&crate::review::REVIEW).git_init.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_history.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_commit.hash(&mut h);",
+      "$&\n    app.kernel.slots.get(&crate::review::REVIEW).git_init.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_history.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_commit.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_stage.hash(&mut h);",
     ],
   ])
   patch("features/plugin-boot/src/later.rs", [
