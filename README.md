@@ -4,16 +4,16 @@
 
 *Unofficial OpenCode Desktop port for Android ARM64. Local client and service; model access is configured separately.*
 
-**[Скачать APK 0.5.5 Preview](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.5.5-preview/OpenCode-arm64-v8a-preview.apk)** · [SHA-256](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.5.5-preview/OpenCode-arm64-v8a-preview.apk.sha256) · [Все выпуски](https://github.com/WenxyManfy/opencode-mobile/releases) · [Установка и данные](docs/INSTALL.md) · [Возможности и ограничения](docs/FEATURES.md) · [Сборка](PORT.md#сборка-на-windows-x64)
+**[Скачать APK 0.5.6 Preview](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.5.6-preview/OpenCode-arm64-v8a-preview.apk)** · [SHA-256](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.5.6-preview/OpenCode-arm64-v8a-preview.apk.sha256) · [Все выпуски](https://github.com/WenxyManfy/opencode-mobile/releases) · [Установка и данные](docs/INSTALL.md) · [Возможности и ограничения](docs/FEATURES.md) · [Сборка](PORT.md#сборка-на-windows-x64)
 
 | | |
 | --- | --- |
 | Android | 11+ (API 30), ARM64 / `arm64-v8a` |
-| Последний опубликованный APK на 31.12.2026 | [0.5.5 Preview, сборка 19](https://github.com/WenxyManfy/opencode-mobile/releases/tag/v0.5.5-preview), OpenCode Desktop 2.7.0 |
+| Последний опубликованный APK на 31.12.2026 | [0.5.6 Preview, сборка 20](https://github.com/WenxyManfy/opencode-mobile/releases/tag/v0.5.6-preview), OpenCode Desktop 2.7.0 |
 | Исходники этой ветки | 0.5.6 Preview (сборка 20), OpenCode 2.7.0; закреплённые версии в [versions.json](versions.json) |
 | Статус | Неофициальная Preview. Проверки проводятся преимущественно в эмуляторе и на синтетических данных. |
 
-APK 0.5.5 Preview опубликован; 0.5.6 Preview — проверенный локальный кандидат, пока не опубликованный на момент подготовки документации. Это предварительные, не стабильные сборки. Подробности и ограничения смотрите в описании выпуска. Наличие исходников или APK само по себе не подтверждает работу каждого сценария на физическом устройстве. Новые доступные выпуски и их контрольные суммы смотрите в Releases.
+APK 0.5.6 Preview опубликован как предварительная сборка, а не стабильный релиз. Подробности и ограничения смотрите в описании выпуска. Наличие исходников или APK само по себе не подтверждает работу каждого сценария на физическом устройстве. Новые доступные выпуски и их контрольные суммы смотрите в Releases.
 
 ## Что можно делать
 
