@@ -4,16 +4,16 @@
 
 *Unofficial OpenCode Desktop port for Android ARM64. Local client and service; model access is configured separately.*
 
-**[Скачать APK и SHA-256 в Releases](https://github.com/WenxyManfy/opencode-mobile/releases)** · [Установка и данные](docs/INSTALL.md) · [Возможности и ограничения](docs/FEATURES.md) · [Сборка](PORT.md#сборка-на-windows-x64)
+**[Скачать APK 0.5.5 Preview](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.5.5-preview/OpenCode-arm64-v8a-preview.apk)** · [SHA-256](https://github.com/WenxyManfy/opencode-mobile/releases/download/v0.5.5-preview/OpenCode-arm64-v8a-preview.apk.sha256) · [Все выпуски](https://github.com/WenxyManfy/opencode-mobile/releases) · [Установка и данные](docs/INSTALL.md) · [Возможности и ограничения](docs/FEATURES.md) · [Сборка](PORT.md#сборка-на-windows-x64)
 
 | | |
 | --- | --- |
 | Android | 11+ (API 30), ARM64 / `arm64-v8a` |
-| Последний опубликованный APK на 31.12.2026 (до новых загрузок) | [0.4.2 Preview, сборка 12](https://github.com/WenxyManfy/opencode-mobile/releases/tag/v0.4.2-preview), OpenCode Desktop 2.6.7 |
+| Последний опубликованный APK на 31.12.2026 | [0.5.5 Preview, сборка 19](https://github.com/WenxyManfy/opencode-mobile/releases/tag/v0.5.5-preview), OpenCode Desktop 2.7.0 |
 | Опубликованные исходники | [0.5.5 Preview](https://github.com/WenxyManfy/opencode-mobile/tree/preview/0.5.5), OpenCode 2.7.0; закреплённые версии в [versions.json](versions.json) |
 | Статус | Неофициальная Preview. Проверки проводятся преимущественно в эмуляторе и на синтетических данных. |
 
-Опубликованные исходники и локально собранные кандидаты не равнозначны опубликованному APK. Таблица фиксирует состояние на момент подготовки документации, а не обещание новых загрузок. Актуальный доступный выпуск и его контрольную сумму смотрите в Releases.
+APK 0.5.5 Preview опубликован; это предварительная, не стабильная сборка. Подробности и ограничения смотрите в описании выпуска. Наличие исходников или APK само по себе не подтверждает работу каждого сценария на физическом устройстве. Новые доступные выпуски и их контрольные суммы смотрите в Releases.
 
 ## Что можно делать
 
