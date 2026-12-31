@@ -11,6 +11,7 @@ fn tabs<H: NarrowHost + 'static>(
     let mut bar = row()
         .key("narrow-view-tabs")
         .role("tablist")
+        .focus_group()
         .label_static(t!("session.view.select"))
         .w_full()
         .h(38.0)
@@ -36,7 +37,8 @@ fn tabs<H: NarrowHost + 'static>(
                 .center_y()
                 .children(
                     s.location_trigger(p, id)
-                        .map(|t| t.h(32.0).shrink().min_w(0.0)),
+                        // The project picker stays a separate Tab stop; arrows move only among session tabs.
+                        .map(|t| t.focus_group_item(false).h(32.0).shrink().min_w(0.0)),
                 ),
         );
     let button = |key: &str, label: &str, selected: bool, face: El| {
@@ -76,8 +78,9 @@ fn tabs<H: NarrowHost + 'static>(
         let chosen = shown == v.id;
         selected |= chosen;
         let face = icon(&v.icon, 16.0).color(if chosen { p.icon } else { p.icon_muted });
+        let label: &str = if v.id == "review:changes" { t!("ui.sessionReview.title.git") } else { &v.title };
         bar = bar.child(
-            button(&format!("narrow-view-{}", v.id), &v.title, chosen, face)
+            button(&format!("narrow-view-{}", v.id), label, chosen, face)
                 .on_press(move |s: &mut H, tx: &mut Tx| enter(s, &session, &view, tx)),
         );
     }
@@ -85,14 +88,16 @@ fn tabs<H: NarrowHost + 'static>(
         let open = s.narrow_state().more.is_open();
         let face = text("•••")
             .font(TAB)
-            .color(if open || !selected { p.text } else { p.muted });
+            .color(if selected { p.muted } else { p.text });
         bar = bar.child(
             button(
                 "narrow-view-more",
                 t!("session.tab.more"),
-                open || !selected,
+                !selected,
                 face,
             )
+            // Focusing the overflow trigger must not open it until Enter, Space or a tap.
+            .no_focus_follows()
             .expanded(open)
             .on_press(|s: &mut H, tx: &mut Tx| crate::more_drawer(s, MoreEvent::Open, tx)),
         );

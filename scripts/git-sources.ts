@@ -8,6 +8,92 @@ import { apk, dirs, run, scratch, sha, work } from "./tools"
 
 export const sourceKit = `Git-${pins.version}-android-sources.zip`
 
+
+// Both packaging and verification use the same normalized filename allowlist.
+function sourceKitFiles(sources: readonly { archive: string }[]) {
+  return [
+    "android/git.json",
+    "scripts/git-android.ts",
+    "scripts/native.ts",
+    "scripts/tools.ts",
+    "versions.json",
+    "README.txt",
+    ...sources.map(({ archive }) => {
+      assert.match(archive, /^[\w.-]+\.zip$/)
+      return `.build/${archive}`
+    }),
+  ]
+}
+
+export function checkGitSourceEntries(entries: readonly string[], files: readonly string[]) {
+  const allowed = new Set(files)
+  assert.equal(allowed.size, files.length, "Duplicate expected source kit file")
+  for (const file of files) {
+    const parts = file.split("/")
+    assert.ok(
+      parts.every((part) => /^[\w.-]+$/.test(part) && part !== "." && part !== ".."),
+      "Invalid expected source kit filename",
+    )
+    // JAR creates directory entries, but other valid ZIP writers may omit them.
+    for (let i = 1; i < parts.length; i++) allowed.add(parts.slice(0, i).join("/") + "/")
+  }
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    // Don't print unexpected entry names: they may themselves contain private data.
+    assert.ok(allowed.has(entry), "Unexpected Git source kit entry")
+    assert.ok(!seen.has(entry), "Duplicate Git source kit entry")
+    seen.add(entry)
+  }
+  for (const file of files) assert.ok(seen.has(file), `Missing Git source kit entry: ${file}`)
+}
+
+// Our JAR-generated source kit is a single, comment-free ZIP32. Read its directory
+// records directly: a newline inside a filename must not masquerade as two lines
+// of "jar tf" output. Also reject conflicting local-header/central-directory names.
+export function gitSourceEntryNames(bytes: ArrayBuffer) {
+  const zip = new DataView(bytes)
+  const end = bytes.byteLength - 22
+  assert.ok(end >= 0 && zip.getUint32(end, true) === 0x06054b50, "Invalid source kit ZIP footer")
+  const count = zip.getUint16(end + 10, true)
+  const directory = zip.getUint32(end + 16, true)
+  assert.ok(
+    zip.getUint32(end + 4, true) === 0 &&
+      zip.getUint16(end + 8, true) === count &&
+      count !== 0xffff &&
+      zip.getUint16(end + 20, true) === 0 &&
+      directory + zip.getUint32(end + 12, true) === end,
+    "Unsupported source kit ZIP layout",
+  )
+  const entries: string[] = []
+  let offset = directory
+  for (let i = 0; i < count; i++) {
+    assert.ok(offset + 46 <= end && zip.getUint32(offset, true) === 0x02014b50, "Invalid source kit ZIP entry")
+    const length = zip.getUint16(offset + 28, true)
+    const next = offset + 46 + length + zip.getUint16(offset + 30, true) + zip.getUint16(offset + 32, true)
+    const local = zip.getUint32(offset + 42, true)
+    assert.ok(
+      length > 0 && next <= end && zip.getUint16(offset + 34, true) === 0 &&
+        local + 30 <= directory && zip.getUint32(local, true) === 0x04034b50,
+      "Invalid source kit ZIP record",
+    )
+    assert.ok(
+      zip.getUint16(local + 26, true) === length &&
+        local + 30 + length + zip.getUint16(local + 28, true) <= directory,
+      "Invalid source kit ZIP filename",
+    )
+    const name = new Uint8Array(bytes, offset + 46, length)
+    const localName = new Uint8Array(bytes, local + 30, length)
+    assert.ok(
+      name.every((byte, index) => byte >= 0x20 && byte < 0x7f && byte === localName[index]),
+      "Invalid or conflicting source kit ZIP filename",
+    )
+    entries.push(new TextDecoder().decode(name))
+    offset = next
+  }
+  assert.equal(offset, end, "Invalid source kit ZIP directory length")
+  return entries
+}
+
 // Use the signed APK's manifest, including when checking older archives after a Git update.
 export async function verifyGitSources(packagePath: string, directory = dirname(packagePath)) {
   const tmp = mkdtempSync(join(scratch, "ocm-git-check-"))
@@ -19,21 +105,9 @@ export async function verifyGitSources(packagePath: string, directory = dirname(
     const kit = join(directory, name)
     const digest = await sha(kit)
     assert.equal((await Bun.file(`${kit}.sha256`).text()).trim(), `${digest}  ${name}`)
-    const archives = signed.sources.map(({ archive }) => {
-      assert.match(archive, /^[\w.-]+\.zip$/)
-      return `.build/${archive}`
-    })
-    const files = [
-      "android/git.json",
-      "scripts/git-android.ts",
-      "scripts/native.ts",
-      "scripts/tools.ts",
-      "versions.json",
-      "README.txt",
-      ...archives,
-    ]
-    const entries = run(["jar", "tf", kit]).split(/\r?\n/)
-    for (const file of files) assert.equal(entries.filter((entry) => entry === file).length, 1, file)
+    const files = sourceKitFiles(signed.sources)
+    const archives = files.filter((file) => file.startsWith(".build/"))
+    checkGitSourceEntries(gitSourceEntryNames(await Bun.file(kit).arrayBuffer()), files)
     run(["jar", "xf", kit, "android/git.json", ...archives], tmp)
     assert.deepEqual(await Bun.file(join(tmp, "android/git.json")).json(), signed)
     for (const [i, path] of archives.entries())
@@ -50,14 +124,8 @@ export async function gitSources() {
   const name = sourceKit
   const kit = join(dirname(apk), name)
   try {
-    for (const path of [
-      "versions.json",
-      "android/git.json",
-      "scripts/git-android.ts",
-      "scripts/native.ts",
-      "scripts/tools.ts",
-      ...pins.sources.map((item) => `.build/${item.archive}`),
-    ]) {
+    const files = sourceKitFiles(pins.sources)
+    for (const path of files.filter((file) => file !== "README.txt")) {
       const file = join(tmp, path)
       dirs(dirname(file))
       copyFileSync(path, file)
@@ -81,8 +149,7 @@ export async function gitSources() {
       tmp,
       ".",
     ])
-    const list = run(["jar", "tf", kit]).split(/\r?\n/)
-    for (const item of pins.sources) assert.ok(list.includes(`.build/${item.archive}`))
+    checkGitSourceEntries(gitSourceEntryNames(await Bun.file(kit).arrayBuffer()), files)
     await Bun.write(`${kit}.sha256`, `${await sha(kit)}  ${name}\n`)
     return kit
   } finally {

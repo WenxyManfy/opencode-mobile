@@ -9,11 +9,19 @@ import { androidGit } from "./git-android"
 import { gitSources, verifyGitSources } from "./git-sources"
 import { apk, dirs, ensure, platform, run, sha, signer, staging, tools, work } from "./tools"
 import { checkSources, signingCertificate, verify } from "./check"
+import {
+  apkCodes,
+  apkVersion,
+  checkBuildVersion,
+  checkSigning,
+  lockReleases,
+  previousApks,
+  sharedCheckout,
+  shouldCreateKey,
+} from "./previous-apks"
 import versions from "../versions.json"
 
-const shared = dirname(run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]))
-const key = join(shared, ".keys", "preview.jks")
-const previous = join(shared, "releases", `OpenCode-${android.abi}-preview.apk`)
+const { shared, key } = sharedCheckout()
 const libs = join(staging, "lib", android.abi)
 const notices = join(staging, "assets", "licenses")
 const base = join(work, "base.apk")
@@ -74,7 +82,7 @@ async function runtime() {
   for (const [name, file] of Object.entries(files)) copyFileSync(file, join(notices, name))
 }
 
-function pack() {
+function pack(createKey: boolean) {
   run([
     join(llvm, "clang.exe"),
     `--target=${target}${android.min}`,
@@ -105,7 +113,29 @@ function pack() {
   run([join(llvm, "llvm-strip"), "--strip-all", output, "-o", join(libs, "libopencode_mobile.so")])
   run(["jar", "uf", base, "-C", staging, "."])
   run([join(tools, "zipalign"), "-f", "-P", "16", "4", base, aligned])
-  if (!existsSync(key))
+  if (createKey && !existsSync(key)) generateKey()
+  run([
+    "java",
+    "-jar",
+    signer,
+    "sign",
+    "--ks",
+    key,
+    "--ks-pass",
+    "pass:android",
+    "--v4-signing-enabled",
+    "false",
+    "--out",
+    candidate,
+    aligned,
+  ])
+}
+
+// Parallel first builds must not generate two different keys in the shared checkout.
+function generateKey() {
+  const unlock = lockReleases(shared)
+  try {
+    if (!shouldCreateKey(existsSync(key), previousApks(shared, apk).references)) return
     run([
       "keytool",
       "-genkeypair",
@@ -126,27 +156,15 @@ function pack() {
       "-dname",
       "CN=Android Debug,O=Android,C=US",
     ])
-  run([
-    "java",
-    "-jar",
-    signer,
-    "sign",
-    "--ks",
-    key,
-    "--ks-pass",
-    "pass:android",
-    "--v4-signing-enabled",
-    "false",
-    "--out",
-    candidate,
-    aligned,
-  ])
+  } finally {
+    unlock()
+  }
 }
 
 checkSources()
 ensure([platform, signer])
-if (existsSync(previous) && !existsSync(key))
-  throw Error("Restore .keys/preview.jks before building an update for the existing APK")
+const { references, paths } = previousApks(shared, apk)
+const createKey = shouldCreateKey(existsSync(key), references)
 rmSync(staging, { recursive: true, force: true })
 dirs(libs, notices, dirname(key), dirname(apk))
 await Promise.all([bundle(), runtime()])
@@ -154,14 +172,22 @@ copyFileSync(service, join(staging, "assets/server.mjs"))
 copyFileSync(join(root, "versions.json"), join(staging, "assets", "versions.json"))
 compile(true)
 dex()
-pack()
+pack(createKey)
 const certificate = await verify(candidate, true)
-for (const prior of new Set([previous, apk])) {
-  if (existsSync(prior) && signingCertificate(prior) !== certificate)
-    throw Error("Signing certificate changed. Existing APK retained; restore .keys/preview.jks")
-}
+const code = apkVersion(candidate).code
+checkBuildVersion(code, apkCodes(paths), "build")
+if (references.length) checkSigning(references, certificate, signingCertificate)
 console.log(`Git source kit: ${await gitSources()}`)
 await verifyGitSources(candidate, dirname(apk))
-copyFileSync(candidate, apk)
-await Bun.write(`${apk}.sha256`, `${await sha(apk)}  ${apk.split(/[\\/]/).at(-1)}\n`)
+const unlock = lockReleases(shared)
+try {
+  const latest = previousApks(shared, apk)
+  checkBuildVersion(code, apkCodes(latest.paths), "build")
+  const added = latest.references.filter((path) => !references.includes(path))
+  if (added.length) checkSigning(added, certificate, signingCertificate)
+  copyFileSync(candidate, apk)
+  await Bun.write(`${apk}.sha256`, `${await sha(apk)}  ${apk.split(/[\\/]/).at(-1)}\n`)
+} finally {
+  unlock()
+}
 console.log(`Verified preview: ${apk} (${(Bun.file(apk).size / 1048576).toFixed(1)} MiB)`)

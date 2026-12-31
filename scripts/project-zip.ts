@@ -20,7 +20,8 @@ assert.equal(libs.length, 1, "Build the selected Desktop target first; check for
 const dir = mkdtempSync(join(scratch, "ocm-zip-"))
 try {
   const exe = serial ? "check-zip" : "check-zip.exe"
-  run([
+  const atomic = serial ? "atomic-zip" : "atomic-zip.exe"
+  const rustc = [
     "rustc",
     `+${versions.rust}`,
     "--edition=2024",
@@ -42,10 +43,9 @@ try {
           "strip=symbols",
         ]
       : []),
-    "tests/project_zip.rs",
-    "-o",
-    join(dir, exe),
-  ])
+  ]
+  run([...rustc, "tests/project_zip.rs", "-o", join(dir, exe)])
+  run([...rustc, "--test", "android/project_zip.rs", "-o", join(dir, atomic)])
   dirs(join(dir, "demo-main"), join(dir, "src"), join(dir, "nested/.git"))
   await Bun.write(join(dir, "demo-main/Пример.txt"), "Привет из Android\n")
   await Bun.write(join(dir, "main.ts"), "export const answer = 42\n")
@@ -81,12 +81,16 @@ try {
   git("update-index", "--add", "--cacheinfo", `120000,${git("hash-object", "-w", "target")},alias`)
   git("archive", "--format=zip", "--output=../link.zip", git("write-tree"))
   const broken = Buffer.from(await Bun.file(join(dir, "flat.zip")).arrayBuffer())
-  const pos = broken.indexOf("answer = 42")
-  assert.ok(pos > 0)
-  broken[pos] ^= 1
+  // Break the later entry so the CRC error can occur after a file has been written.
+  const main = broken.indexOf("answer = 42")
+  const app = broken.indexOf("function start()")
+  assert.ok(main > 0 && app > 0)
+  broken[Math.max(main, app)] ^= 1
   await Bun.write(join(dir, "bad.zip"), broken)
-  if (!serial) console.log(run([join(dir, exe)], dir))
-  else {
+  if (!serial) {
+    console.log(run([join(dir, exe)], dir))
+    console.log(run([join(dir, atomic)], dir))
+  } else {
     const port = Bun.argv[3] ?? "5037"
     assert.match(port, /^\d+$/)
     const adb = (...args: string[]) =>
@@ -99,6 +103,7 @@ try {
         "push",
         "-Z",
         exe,
+        atomic,
         "tree.zip",
         "flat.zip",
         "metadata.zip",
@@ -107,8 +112,8 @@ try {
         "link.zip",
         `${remote}/`,
       )
-      adb("shell", "chmod", "700", `${remote}/${exe}`)
-      console.log(adb("shell", `cd ${remote} && exec ./${exe}`))
+      adb("shell", "chmod", "700", `${remote}/${exe}`, `${remote}/${atomic}`)
+      console.log(adb("shell", `cd ${remote} && ./${exe} && exec ./${atomic}`))
     } finally {
       adb("shell", "rm", "-rf", remote)
     }

@@ -12,7 +12,7 @@ import { launch } from "../scripts/service"
 import { scratch } from "../scripts/tools"
 import { checkCatalog, config, events, request } from "./chat-client"
 import { projectSession } from "./project-client"
-import { imageCheck, imageConfig } from "./image-client"
+import { bmp, imageCheck, imageConfig } from "./image-client"
 
 const normalize = Effect.runSync(make)
 const limits = {
@@ -78,12 +78,8 @@ const animatedGif = Buffer.concat([
   Buffer.of(0x21, 0xfe, 2, 0x2c, 0x3b, 0),
   gif.subarray(19),
 ])
-const bmp = Buffer.from(
-  "424d3e0000000000000036000000280000000200000001000000010018000000000008000000000000000000000000000000000000003344556677880000",
-  "hex",
-)
 
-test("transparent PNG and WebP pixels survive shrinking, oversized BMP becomes PNG", async () => {
+test("transparent PNG and WebP pixels survive shrinking", async () => {
   for (const format of ["png", "webp"] as const) {
     const input = await new Bun.Image(png())[format]().buffer()
     const output = await check(input, format, pixelLimit)
@@ -94,6 +90,22 @@ test("transparent PNG and WebP pixels survive shrinking, oversized BMP becomes P
     assert.equal(raw.length, 5)
     assert.equal(raw[4], 80)
   }
+})
+
+test("BMP converts to PNG at original dimensions even when auto-resize is disabled", async () => {
+  const output = await check(bmp, "bmp")
+  assert.equal(output.mime, "image/png")
+  assert.deepEqual(await new Bun.Image(Buffer.from(output.content, "base64")).metadata(), {
+    width: 2,
+    height: 1,
+    format: "png",
+  })
+  assert.deepEqual(await check(bmp, "bmp", { autoResize: false }), output)
+  await assert.rejects(check(bmp, "bmp", { ...pixelLimit, autoResize: false }), /2x1/)
+  await assert.rejects(
+    check(bmp, "bmp", { maxBase64Bytes: output.content.length - 1, autoResize: false }),
+    /2x1/,
+  )
   assert.equal((await check(bmp, "bmp", pixelLimit)).mime, "image/png")
 })
 
@@ -323,12 +335,14 @@ for (const mode of ["default", "custom", "disabled"] as const) {
     const home = mkdtempSync(join(scratch, "ocm-image-"))
     const directory = join(home, "projects/Workspace")
     const file = join(directory, "Мой снимок.png")
+    const bitmap = join(directory, "Пара пикселей.bmp")
     try {
       await Bun.write(join(home, "config/opencode.json"), imageConfig(mode))
       const api = await launch(home, 0, true, randomBytes(32))
       try {
         const stream = await events(api)
         await checkCatalog(api, stream).finally(() => stream.close())
+        await Bun.write(bitmap, bmp)
         await imageCheck(
           api,
           directory,
@@ -338,7 +352,9 @@ for (const mode of ["default", "custom", "disabled"] as const) {
             return pathToFileURL(file).href
           },
           async () => Buffer.from(await Bun.file(file).bytes()),
+          pathToFileURL(bitmap).href,
         )
+        assert.deepEqual(Buffer.from(await Bun.file(bitmap).bytes()), bmp)
       } finally {
         await api.close()
       }

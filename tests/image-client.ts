@@ -6,6 +6,10 @@ const pixel = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
   "base64",
 )
+export const bmp = Buffer.from(
+  "424d3e0000000000000036000000280000000200000001000000010018000000000008000000000000000000000000000000000000003344556677880000",
+  "hex",
+)
 const formats = ["png", "png", "jpeg", "webp"] as const
 const sizes = [
   [3000, 400],
@@ -27,15 +31,17 @@ export async function imageCheck(
   mode: ImageMode,
   save: (bytes: Buffer) => Promise<string>,
   read: () => Promise<Buffer>,
+  bmpUri?: string,
 ) {
   const images = await Promise.all(
     formats.map((fmt, i) => new Bun.Image(pixel).resize(sizes[i][0], sizes[i][1])[fmt]().buffer()),
   )
   const local = await save(images[0])
-  const attachments = images.map((bytes, i) => ({
+  const attachments = (mode === "disabled" ? [] : images).map((bytes, i) => ({
     name: `test-${i}.${formats[i]}`,
     uri: i === 0 ? local : `data:image/${formats[i]};base64,` + bytes.toString("base64"),
   }))
+  if (bmpUri) attachments.push({ name: "test.bmp", uri: bmpUri })
   const route = `session/${(await projectSession(api, directory)).id}`
   const reject = async (uri: string, reason: string) => {
     const reply = await fetch(`${api.url}/api/${route}/prompt`, {
@@ -56,9 +62,8 @@ export async function imageCheck(
     "data:image/png;base64," + images[0].subarray(0, 33).toString("base64"),
     "could not be decoded",
   )
-  if (mode === "disabled") {
-    await reject(local, "3000x400")
-  } else {
+  if (mode === "disabled") await reject(local, "3000x400")
+  if (attachments.length) {
     const stream = await events(api)
     try {
       await (
@@ -84,7 +89,12 @@ export async function imageCheck(
               [267, 2000],
               [2000, 667],
             ]
-      const sizesAtProvider = expected.map((dims, i) => [...dims, formats[i], "data:image/" + formats[i]])
+      const sizesAtProvider = (mode === "disabled" ? [] : expected).map((dims, i) => [
+        ...dims,
+        formats[i],
+        "data:image/" + formats[i],
+      ])
+      if (bmpUri) sizesAtProvider.push([2, 1, "png", "data:image/png"])
       const text = reply?.content.find((part: { type: string }) => part.type === "text")?.text
       assert.equal(text, "SIZES" + JSON.stringify(sizesAtProvider))
     } finally {

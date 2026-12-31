@@ -3,7 +3,7 @@ import { copyFileSync, mkdirSync } from "node:fs"
 import { service } from "./bundle"
 
 // The same startup handshake is used by the Windows preview and the ARM64 emulator smoke run.
-export async function readEndpoint(stdout: ReadableStream<Uint8Array>) {
+export async function readEndpoint(stdout: ReadableStream<Uint8Array>, onTask?: (line: string) => void) {
   const reader = stdout.getReader()
   const decoder = new TextDecoder()
   let lines = ""
@@ -17,7 +17,18 @@ export async function readEndpoint(stdout: ReadableStream<Uint8Array>) {
       continue
     }
     reader.releaseLock()
-    void stdout.pipeTo(new WritableStream()).catch(() => {})
+    if (onTask) {
+      let pending = ""
+      const write = (chunk: string) => {
+        const parts = (pending + chunk).split(/\r?\n/)
+        pending = parts.pop()!.slice(-512)
+        for (const line of parts) if (line.startsWith("OCM_TASK ")) onTask(line)
+      }
+      write(lines.slice(ready.index + ready[0].length))
+      void stdout
+        .pipeTo(new WritableStream({ write: (chunk) => write(decoder.decode(chunk, { stream: true })) }))
+        .catch(() => {})
+    } else void stdout.pipeTo(new WritableStream()).catch(() => {})
     return { port: ready[1], password: ready[2] }
   }
 }
@@ -29,6 +40,7 @@ export async function launch(
   fixture = false,
   dataKey?: Uint8Array,
   bundle = service,
+  onTask?: (line: string) => void,
 ) {
   mkdirSync(home, { recursive: true })
   const script = join(home, "server.mjs")
@@ -46,6 +58,7 @@ export async function launch(
     OCM_HOME: home,
     OCM_KEY_STDIN: dataKey ? "1" : undefined,
     OCM_RESUME_SESSIONS: dataKey ? "1" : undefined,
+    OCM_TASK_EVENTS: onTask ? "1" : undefined,
     OCM_PORT: String(port),
     XDG_DATA_HOME: join(home, "data"),
     XDG_CONFIG_HOME: join(home, "config"),
@@ -66,7 +79,7 @@ export async function launch(
       proc.stdin.write(dataKey)
       await proc.stdin.flush()
     }
-    const ready = await readEndpoint(proc.stdout)
+    const ready = await readEndpoint(proc.stdout, onTask)
     return {
       url: `http://127.0.0.1:${ready.port}`,
       password: ready.password,

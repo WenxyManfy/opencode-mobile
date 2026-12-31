@@ -16,7 +16,9 @@ globalThis.fetch = Object.assign(
     }
     if (body.model !== "test-chat" || !body.stream) throw Error("Unexpected model")
     const last = body.messages.at(-1)
-    const task = JSON.stringify(last?.content ?? "").match(/save-(allow|deny|shell|search|undo|rune)/)?.[1]
+    const task = JSON.stringify(last?.content ?? "").match(
+      /save-(allow|deny|shell|search|undo|rune|crash)/,
+    )?.[1]
     if (task && last?.role === "user") {
       const tools: [string, object][] = []
       if (task === "search") {
@@ -30,6 +32,18 @@ globalThis.fetch = Object.assign(
           const diff = await tools.rune.open_diff({path:"src/Код.ts",mode:"uncommitted",view:"unified"});
           return {file,diff};`
         tools.push(["execute", { code }])
+      } else if (task === "crash") {
+        // Hold the shell itself. On Windows the launcher of a separate executable can
+        // report exit before that child writes its first byte, even with the gate closed.
+        const command =
+          process.platform === "win32"
+            ? `Add-Content -Path actions.txt -Value x -NoNewline -Encoding ascii
+for ($i=0; $i -lt 500 -and (Test-Path hold); $i++) { Start-Sleep -Milliseconds 20 }
+Set-Content -Path finished -Value done`
+            : `printf x >> actions.txt
+i=0; while [ -f hold ] && [ "$i" -lt 500 ]; do sleep 0.02; i=$((i + 1)); done
+printf done > finished`
+        tools.push(["shell", { command }])
       } else if (task === "undo") {
         const runtime = process.platform === "win32" ? "bun.exe" : "bun"
         tools.push(["shell", { command: `${runtime} edit-fixture.mjs` }])
@@ -96,8 +110,9 @@ globalThis.fetch = Object.assign(
       })
     }
     if (
-      messages.includes("interrupt-fixture") &&
-      !messages.includes("The server restarted while you were working")
+      messages.includes("interrupt-fixture-repeat") ||
+      (messages.includes("interrupt-fixture") &&
+        !messages.includes("The server restarted while you were working"))
     ) {
       // The test terminates just this child once it receives the first token.
       return new Response(

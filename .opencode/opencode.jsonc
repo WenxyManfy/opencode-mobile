@@ -1,0 +1,5 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Disable the project 70-response compactor; the global Xingchi plugin handles 80-response compaction.
+  "plugins": ["-early-compact", "xingchi-early-compact"]
+}

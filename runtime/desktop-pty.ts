@@ -34,6 +34,7 @@ type Client = {
 const historyLimit = 256 * 1024
 const liveLimit = 16
 const finishedLimit = 16
+const stopGraceMs = 1000
 const fault = (message: string, kind = "request") => Object.assign(Error(message), { kind })
 
 // Adapter for the non-persistent /api/pty endpoints. Bun includes its own PTY implementation;
@@ -100,6 +101,20 @@ export function terminalRows(output: string, rows: number) {
   let start = 0
   while (reset.exec(output)) start = reset.lastIndex
   return Bun.stripANSI(output.slice(start)).split(/\r?\n/).slice(-rows)
+}
+
+// Estimate the live cursor from hard lines and simple wraps, not VT cursor movements.
+// Filling the rightmost cell only wraps when the next character arrives.
+function terminalCursor(lines: string[], cols: number, rows: number) {
+  const width = Bun.stringWidth(lines.at(-1) ?? "")
+  let height = Math.max(1, Math.ceil(width / cols))
+  for (let i = lines.length - 2; i >= 0 && height < rows; i--) {
+    height += Math.max(1, Math.ceil(Bun.stringWidth(lines[i]) / cols))
+  }
+  return {
+    cursor_x: width ? width % cols || cols - 1 : 0,
+    cursor_y: Math.min(rows, height) - 1,
+  }
 }
 
 function open(input: Input, id: number, onExit: (id: number) => void) {
@@ -208,7 +223,17 @@ function open(input: Input, id: number, onExit: (id: number) => void) {
     },
   })
   info.pid = proc.pid
+  let force: ReturnType<typeof setTimeout> | undefined
+  function signal(name: "SIGTERM" | "SIGKILL") {
+    if (proc.exitCode !== null || proc.signalCode !== null) return
+    try {
+      proc.kill(name)
+    } catch {
+      // Exit can race the signal. Only proc.exited can release the slot.
+    }
+  }
   void proc.exited.then((code) => {
+    clearTimeout(force)
     info.lifecycle = { status: "exited", exit_code: code }
     onExit(id)
     emit({ type: "exited", exitCode: code, finalOffset: info.output_tail })
@@ -234,17 +259,19 @@ function open(input: Input, id: number, onExit: (id: number) => void) {
   return {
     info,
     stop() {
-      if (proc.exitCode === null && proc.signalCode === null) proc.kill()
+      if (force || info.lifecycle.status === "exited") return
+      force = setTimeout(() => signal("SIGKILL"), stopGraceMs)
+      signal("SIGTERM")
     },
     command(cmd: Input) {
       if (cmd.op === "snapshot" || cmd.op === "read_rows") {
         const checkpoint = replay(info.output_head)
         // The native Ghostty renderer consumes the VT stream. Plain text is for terminal/read.
-        const lines = terminalRows(checkpoint.toString("utf8"), cmd.rows ?? info.pty.rows)
-        const cursor = {
-          cursor_x: Bun.stringWidth(lines.at(-1) ?? "") % info.pty.cols,
-          cursor_y: Math.min(info.pty.rows, lines.length) - 1,
-        }
+        const { cols, rows } = info.pty
+        const requested = cmd.rows ?? rows
+        const screen = terminalRows(checkpoint.toString("utf8"), Math.max(rows, requested))
+        const cursor = terminalCursor(screen, cols, rows)
+        const lines = requested < screen.length ? screen.slice(-requested) : screen
         if (cmd.op === "read_rows") return { type: "rows", process: info, lines, ...cursor }
         return {
           type: "snapshot",
@@ -325,8 +352,10 @@ function open(input: Input, id: number, onExit: (id: number) => void) {
 
 export const mobileTransport = Effect.fnUntraced(function* () {
   const terminals = new Map<number, ReturnType<typeof open>>()
+  const live = new Set<number>() // Includes removed children until they actually exit.
   const finished = new Set<number>()
   function onExit(id: number) {
+    live.delete(id)
     if (!terminals.has(id)) return // explicitly removed or shut down
     finished.add(id)
     if (finished.size <= finishedLimit) return
@@ -356,8 +385,9 @@ export const mobileTransport = Effect.fnUntraced(function* () {
             processes: input.mode === "pipe" ? [] : Array.from(terminals.values(), (t) => t.info),
           }
         if (input.op === "create_pty") {
-          if (terminals.size - finished.size >= liveLimit) throw fault("Terminal limit reached")
+          if (live.size >= liveLimit) throw fault("Terminal limit reached")
           const term = open(input, next++, onExit)
+          live.add(term.info.id)
           terminals.set(term.info.id, term)
           return { type: "created", process: term.info }
         }

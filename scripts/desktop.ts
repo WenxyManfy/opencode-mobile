@@ -3,6 +3,10 @@ import { join, relative } from "node:path"
 import { root, llvm, target, android, sdk } from "./native"
 import { documents } from "./documents"
 import { phoneLayout } from "./phone-layout"
+import { mobileLocale } from "./mobile-locale"
+import { mobileAttachments } from "./mobile-attachments"
+import { taskLinks } from "./task-links"
+import { touchFixes } from "./touch-fixes"
 import versions from "../versions.json"
 
 // Build the actual Desktop workspace. Platform changes apply only to the disposable copy.
@@ -106,7 +110,7 @@ export function prepare(device = true) {
       )
       .replace(
         "[dependencies]",
-        `[target.'cfg(target_os = "android")'.dependencies]\nlibc = "0.2"\nrune = { workspace = true, features = ["gles"] }\n\n[dependencies]`,
+        `[target.'cfg(target_os = "android")'.dependencies]\nlibc = "0.2"\nrune-core.workspace = true\nrune = { workspace = true, features = ["gles"] }\n\n[dependencies]`,
       ),
   )
   adapt(
@@ -142,10 +146,13 @@ export function prepare(device = true) {
     ),
   )
   // Both builds share the staging tree. Restore the upstream views when returning to Windows.
-  phoneLayout((path, change) => {
+  const mobile = (path: string, change: (src: string) => string) => {
     if (device) adapt(path, change)
     else put(join(desktop, path), threadLocals(path, read(join(base, path))))
-  })
+  }
+  phoneLayout(mobileLocale(touchFixes(mobile)))
+  mobileAttachments(mobile)
+  taskLinks(mobile)
   adapt("apps/desktop/src/workspace/lifecycle/launch/last_exit/os/unix.rs", (src) =>
     src.replace(/fn siginfo_fault_addr[^]*?\n}/, (fn) =>
       fn.replaceAll('target_os = "linux"', 'any(target_os = "linux", target_os = "android")'),

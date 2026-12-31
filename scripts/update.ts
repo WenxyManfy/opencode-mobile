@@ -5,16 +5,28 @@ import {
   writeFileSync,
   rmSync,
   mkdtempSync,
-  readdirSync,
   renameSync,
 } from "node:fs"
-import { basename, dirname, join } from "node:path"
+import { basename, join } from "node:path"
 import { root } from "./native"
-import { apk, dirs, run, sha, tools, work } from "./tools"
+import { apk, dirs, run, scratch, sha, work } from "./tools"
 import { checkSources, signingCertificate } from "./check"
+import {
+  apkCodes,
+  apkVersion,
+  checkBuildVersion,
+  checkSigning,
+  lockReleases,
+  previousApks,
+  sharedCheckout,
+  shouldCreateKey,
+} from "./previous-apks"
+import port from "../package.json"
 import current from "../versions.json"
 import git from "../android/git.json"
 import { sourceKit, verifyGitSources } from "./git-sources"
+
+export { parseApkVersion } from "./previous-apks"
 
 const github = "https://github.com/anomalyco"
 const version = /^v?(\d+\.\d+\.\d+)$/
@@ -26,31 +38,27 @@ export function stableTag(input: string) {
 
 // The main checkout stays pinned when the user prepares successive updates. Reuse the largest
 // published Android build number as a floor, including when a newer port was built locally.
-export function incrementManifest(source: string, codes: number[]) {
-  const pattern = /android:versionCode="(\d+)"/
-  const code = Math.max(Number(pattern.exec(source)?.[1]), ...codes)
+const codePattern = /android:versionCode="(\d+)"/
+function nextVersionCode(source: string, codes: number[]) {
+  const code = Math.max(Number(codePattern.exec(source)?.[1]), ...codes)
   if (!Number.isSafeInteger(code) || code < 1 || code >= 2_100_000_000) throw Error("Invalid versionCode")
-  return source.replace(pattern, `android:versionCode="${code + 1}"`)
+  return code + 1
 }
 
-function previousCodes(folder: string, next?: string) {
-  const paths = existsSync(apk) ? [apk] : []
-  if (existsSync(folder)) {
-    for (const name of readdirSync(folder)) {
-      if (!name.startsWith("v") || !version.test(name)) continue
-      const path = join(folder, name, basename(apk))
-      if (!existsSync(path)) continue
-      if (next && Bun.semver.order(name.slice(1), next) > 0)
-        throw Error(`Newer build already prepared: ${name}`)
-      paths.push(path)
-    }
-  }
-  return paths.map((path) => {
-    const info = run([join(tools, "aapt"), "dump", "badging", path])
-    const code = /^package: name='dev\.ocmobile\.app\.preview' versionCode='(\d+)'/m.exec(info)?.[1]
-    if (!code) throw Error(`Unexpected Android package: ${path}`)
-    return Number(code)
-  })
+export function incrementManifest(source: string, codes: number[]) {
+  return source.replace(codePattern, `android:versionCode="${nextVersionCode(source, codes)}"`)
+}
+
+type ExpectedUpdate = { opencode: string; minimum: number }
+
+export function checkUpdateVersion(
+  actual: ReturnType<typeof apkVersion> & { opencode: unknown },
+  expected: ExpectedUpdate,
+) {
+  if (actual.code < expected.minimum)
+    throw Error(`Outdated update: versionCode ${actual.code}, expected at least ${expected.minimum}`)
+  if (actual.versionName !== `${port.version}-preview` || actual.opencode !== expected.opencode)
+    throw Error(`Expected Android ${port.version}-preview with OpenCode ${expected.opencode}`)
 }
 
 export function desktopPins(cargo: string, toolchain: string, manifest: string) {
@@ -109,16 +117,37 @@ function cloneSource(cwd: string, name: string, reference: string, rehearse: boo
   return run(["git", "rev-parse", "HEAD"], path)
 }
 
-async function checkedUpdate(folder: string, previous?: string) {
+// keytool writes the public DER certificate to stdout. Hash the bytes, not a decoded string.
+function localCertificate(key: string) {
+  if (!existsSync(key)) throw Error("Missing .keys/preview.jks; cannot verify the update certificate")
+  const cert = Bun.spawnSync(
+    ["keytool", "-exportcert", "-keystore", key, "-alias", "androiddebugkey", "-storepass", "android"],
+    { stdout: "pipe", stderr: "pipe" },
+  )
+  if (!cert.success || !cert.stdout.length) throw Error("Cannot export the local signing certificate")
+  return new Bun.CryptoHasher("sha256").update(cert.stdout).digest("hex")
+}
+
+async function checkedUpdate(folder: string, references: string[], expected: ExpectedUpdate, key?: string) {
   const path = join(folder, basename(apk))
   if (readFileSync(`${path}.sha256`, "utf8").trim() !== `${await sha(path)}  ${basename(apk)}`)
     throw Error(`Invalid APK checksum: ${path}`)
   const certificate = signingCertificate(path)
-  if (previous && existsSync(previous) && signingCertificate(previous) !== certificate)
-    throw Error(`Update signed with a different certificate: ${path}`)
+  checkSigning(references, certificate, signingCertificate, key ? () => localCertificate(key) : undefined)
+  const version = apkVersion(path)
   const files = run(["jar", "tf", path]).split(/\r?\n/)
-  if (files.includes("assets/git.json")) await verifyGitSources(path)
-  return path
+  const pins = "assets/versions.json"
+  if (files.filter((name) => name === pins).length !== 1) throw Error(`Invalid ${pins}: ${path}`)
+  const tmp = mkdtempSync(join(scratch, "ocm-update-"))
+  try {
+    run(["jar", "xf", path, pins], tmp)
+    const { opencode } = JSON.parse(readFileSync(join(tmp, pins), "utf8"))
+    checkUpdateVersion({ ...version, opencode }, expected)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+  if (version.code >= 10 || files.includes("assets/git.json")) await verifyGitSources(path)
+  return { path, code: version.code, certificate }
 }
 
 async function update() {
@@ -142,15 +171,25 @@ async function update() {
     return
   }
   if (!rehearsal && !Bun.semver.satisfies(next, `>${current.opencode}`)) throw Error("Downgrade refused")
-  const updates = join(dirname(apk), "updates")
+  const { shared, key } = sharedCheckout()
+  const updates = join(shared, "releases", "updates")
   const release = join(updates, tag)
-  if (!rehearsal && existsSync(release)) {
-    console.log(`Обновление уже собрано: ${await checkedUpdate(release, apk)}`)
+  const prepared = !rehearsal && existsSync(release)
+  if (!prepared && run(["git", "status", "--porcelain"]))
+    throw Error("Commit the current changes before preparing an update")
+  const manifest = "android/AndroidManifest.xml"
+  const history = previousApks(shared, apk, rehearsal ? undefined : next)
+  if (!prepared && !rehearsal) shouldCreateKey(existsSync(key), history.references)
+  const codes = apkCodes(history.paths)
+  const expected = {
+    opencode: next,
+    minimum: nextVersionCode(readFileSync(join(root, manifest), "utf8"), codes),
+  }
+  if (prepared) {
+    const verified = await checkedUpdate(release, history.references, expected, key)
+    console.log(`Обновление уже собрано: ${verified.path}`)
     return
   }
-  if (run(["git", "status", "--porcelain"]))
-    throw Error("Commit the current changes before preparing an update")
-  const codes = previousCodes(updates, rehearsal ? undefined : next)
   const branch = `${rehearsal ? "rehearse" : "update"}-${tag}`
   const base = join(work, "updates")
   dirs(base)
@@ -189,7 +228,6 @@ async function update() {
   })) {
     writeFileSync(join(cwd, file), JSON.stringify(value, null, 2) + "\n")
   }
-  const manifest = "android/AndroidManifest.xml"
   writeFileSync(join(cwd, manifest), incrementManifest(read(manifest), codes))
   // Keep updates independent of the host Git version's archive format. Each
   // worktree still verifies the inputs before building its own Android tools.
@@ -209,8 +247,23 @@ async function update() {
     for (const name of [basename(apk), `${basename(apk)}.sha256`, sourceKit, `${sourceKit}.sha256`])
       copyFileSync(join(cwd, "releases", name), join(temp, name))
     // Rehearsals use a throwaway checkout with a separate test signing key.
-    await checkedUpdate(temp, rehearsal ? join(cwd, "releases", basename(apk)) : apk)
-    renameSync(temp, join(parent, tag))
+    if (rehearsal) {
+      await checkedUpdate(temp, [join(cwd, "releases", basename(apk))], expected)
+      renameSync(temp, join(parent, tag))
+    } else {
+      const verified = await checkedUpdate(temp, history.references, expected, key)
+      const unlock = lockReleases(shared)
+      try {
+        if (existsSync(release)) throw Error(`Update already published: ${release}`)
+        const latest = previousApks(shared, apk, next)
+        checkBuildVersion(verified.code, apkCodes(latest.paths), "update")
+        const added = latest.references.filter((path) => !history.references.includes(path))
+        if (added.length) checkSigning(added, verified.certificate, signingCertificate)
+        renameSync(temp, release)
+      } finally {
+        unlock()
+      }
+    }
   } finally {
     rmSync(temp, { recursive: true, force: true })
   }

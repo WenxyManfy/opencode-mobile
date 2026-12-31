@@ -1,6 +1,9 @@
 import { join } from "node:path"
 import { mkdirSync } from "node:fs"
 import { root } from "./native"
+import { configReferenceWatch } from "./config-reference-watch"
+import { createResumeGuard } from "./resume-guard"
+import { automationGuard } from "./automation-guard"
 
 export const assets = join(root, ".build", "assets")
 export const service = join(assets, "server.mjs")
@@ -17,11 +20,18 @@ function listener(source: string) {
       'import { createServer } from "node:http";',
       `import { SdkPlugins } from "@opencode/core/plugin/sdk";
 import { PluginPromise } from "@opencode/core/plugin/promise";
+import { Session as MobileSession } from "@opencode/core/session";
+import { Job as MobileJob } from "@opencode/core/job";
+import { watchTasks } from "ocm:tasks";
 import earlyCompact from "ocm:early-compact";`,
     )
     .replace(
       boot,
-      `yield* Context.get(context, SdkPlugins.Service).register(PluginPromise.fromPromise(earlyCompact));
+      `if (process.env.OCM_TASK_EVENTS === "1") yield* watchTasks(
+        Context.get(context, Bus.Service), Context.get(context, MobileSession.Service), Context.get(context, MobileJob.Service)
+      ).pipe(Effect.provideService(Scope.Scope, applicationScope));
+    yield* Context.get(context, SdkPlugins.Service).register(PluginPromise.fromPromise(earlyCompact));
+    if (process.env.OCM_RESUME_SESSIONS === "1") yield* Context.get(context, SessionRestart.Service).parkInterruptedTools.pipe(Effect.provideContext(context));
     if (lifecycle || process.env.OCM_RESUME_SESSIONS === "1") {
       yield* installRestartContinuity(context)`,
     )
@@ -79,7 +89,13 @@ export async function bundle() {
   let instructionRoot = false
   let instructionReader = false
   let configWatch = false
+  let referenceWatch = false
   let patchBudget = false
+  let recovery = false
+  let inbox = false
+  let timerWake = false
+  let reportWake = false
+  const resumeGuard = createResumeGuard()
   mkdirSync(assets, { recursive: true })
   const build = await Bun.build({
     entrypoints: [join(root, "runtime/server.ts")],
@@ -114,6 +130,44 @@ export async function bundle() {
           builder.onResolve({ filter: /^ocm:early-compact$/ }, () => ({
             path: join(root, ".opencode/plugins/early-compact/index.ts"),
           }))
+          builder.onResolve({ filter: /^ocm:tasks$/ }, () => ({
+            path: join(root, "runtime/task-events.ts"),
+          }))
+          builder.onResolve({ filter: /^ocm:recovery$/ }, () => ({
+            path: join(root, "runtime/recovery.ts"),
+          }))
+          builder.onResolve({ filter: /^ocm:timers$/ }, () => ({
+            path: join(root, "runtime/automation-recovery.ts"),
+          }))
+          // The upstream sweep runs in a background fiber. Finish the safety check before
+          // accepting prompts or starting timers, but don't wait for plugins or model calls.
+          builder.onLoad(
+            { filter: /[\\/]@opencode[\\/]core[\\/]dist[\\/]session[\\/]execution[\\/]restart\.js$/ },
+            async ({ path }) => {
+              const source = await Bun.file(path).text()
+              const start =
+                "resumeSuspendedSessions: Effect.gen(function* () {\n      yield* transferWakeOnRestart();"
+              const attempts = "options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS"
+              if (recovery || source.split(start).length !== 2 || source.split(attempts).length !== 2)
+                throw Error("Review OpenCode session restart sweep")
+              recovery = true
+              const contents = source
+                .replace(attempts, `process.env.OCM_RESUME_SESSIONS === "1" ? 1 : ${attempts}`)
+                .replace(
+                  start,
+                  `parkInterruptedTools: Effect.gen(function* () {
+      yield* transferWakeOnRestart();
+      yield* parkInterruptedTools(db, store, bus, jobs);
+    }),
+    resumeSuspendedSessions: Effect.gen(function* () {
+      if (process.env.OCM_RESUME_SESSIONS !== "1") yield* transferWakeOnRestart();`,
+                )
+              return {
+                contents: 'import { parkInterruptedTools } from "ocm:recovery";\n' + contents,
+                loader: "js",
+              }
+            },
+          )
           builder.onResolve({ filter: /^ocm:instructions$/ }, () => ({
             path: join(root, "runtime/instructions.ts"),
           }))
@@ -159,7 +213,40 @@ export async function bundle() {
               filter: /[\\/]@opencode[\\/]core[\\/]dist[\\/]chunks[\\/].+\.js$/,
             },
             async ({ path }) => {
-              const source = await Bun.file(path).text()
+              const original = await Bun.file(path).text()
+              const source = resumeGuard.adapt(path, original)
+              // Coalescing an existing timer message and recovering a subagent report both
+              // ring the doorbell directly. A poke alone checks for a ring and stays idle.
+              const timer = "yield* ring2(db, target.id);"
+              const report = "poke,\n    ring: (sessionID) => ring2(db, sessionID),\n    draining:"
+              if (source.includes(timer) || source.includes(report)) {
+                const hook = source.includes(timer) ? timer : report
+                if (source.split(hook).length !== 2 || (hook === timer ? timerWake : reportWake))
+                  throw Error("Review OpenCode background wake path")
+                if (hook === timer) timerWake = true
+                else reportWake = true
+                const guarded = hook === timer ? automationGuard(source) : source
+                const contents = guarded.replace(hook, hook.replace("ring2(", "wakeAfterNotice("))
+                return {
+                  contents: 'import { wakeAfterNotice } from "ocm:recovery";\n' + contents,
+                  loader: "js",
+                }
+              }
+              if (source.includes('Effect.fn("SessionInbox.admit")')) {
+                // Job reports can arrive after the sweep, bypassing the original execution claim.
+                const wake = "request.wake ? { commit: () => ring2(db, request.sessionID) } : undefined"
+                if (inbox || source.split(wake).length !== 2) throw Error("Review OpenCode inbox wake")
+                inbox = true
+                const contents = source.replace(
+                  wake,
+                  `request.wake ? { commit: () => request.item.type === "synthetic"
+                    ? wakeAfterNotice(db, request.sessionID) : ring2(db, request.sessionID) } : undefined`,
+                )
+                return {
+                  contents: 'import { wakeAfterNotice } from "ocm:recovery";\n' + contents,
+                  loader: "js",
+                }
+              }
               if (source.includes("// src/plugin/vcs/git.ts")) {
                 // Expanding an untracked directory can consume the entire 10 MB diff budget
                 // before the first tracked edit. Allocate tracked patches first, then restore
@@ -180,7 +267,7 @@ export async function bundle() {
                   contents: source
                     .replace(
                       loop,
-                      `const priority = ref && options?.untracked === "files";
+                      `const priority = (options?.untracked ?? "files") === "files";
   const byName = (a, b) => a.file.localeCompare(b.file);
   const ordered = priority ? (a, b) => Number(a.code === "??") - Number(b.code === "??") || byName(a, b) : byName;
   for (const item of list.toSorted(ordered)) {`,
@@ -188,6 +275,11 @@ export async function bundle() {
                     .replace(end, "  if (priority) next.sort(byName);\n" + end),
                   loader: "js",
                 }
+              }
+              if (source.includes('Effect.fn("Config.reconcileWatches")')) {
+                if (referenceWatch) throw Error("Ambiguous OpenCode configuration watch adapter")
+                referenceWatch = true
+                return { contents: configReferenceWatch(source), loader: "js" }
               }
               if (source.includes("// src/config/watch.ts")) {
                 // The recursive Parcel backend isn't shipped. Reuse OpenCode's own entry
@@ -243,6 +335,7 @@ export async function bundle() {
                 storage = true
                 return { contents: credentials(source), loader: "js" }
               }
+              if (source !== original) return { contents: source, loader: "js" }
               if (!source.includes('from "#persistent-pty-binary"')) return
               const changed = source.replace(
                 /const daemon = yield\* makeDaemonTransport\d*\(/,
@@ -267,9 +360,19 @@ export async function bundle() {
   if (!build.success || build.outputs.length !== 1)
     throw Error(`Server bundle: ${build.logs.join("\n")} ${build.outputs.map((x) => x.path)}`)
   if (!bound || !listening || !storage) throw Error("Review OpenCode server adapters for this version")
+  if (!recovery || !inbox || !timerWake || !reportWake)
+    throw Error("Review OpenCode recovery adapters for this version")
+  resumeGuard.verify()
   if (imageImports.size !== 2) throw Error("Review OpenCode image normalization and project icon imports")
   if (!patchBudget) throw Error("Review OpenCode Git patch ordering")
-  if (!terminalCwd || !instructionDiscovery || !instructionRoot || !instructionReader || !configWatch)
+  if (
+    !terminalCwd ||
+    !instructionDiscovery ||
+    !instructionRoot ||
+    !instructionReader ||
+    !configWatch ||
+    !referenceWatch
+  )
     throw Error("Review OpenCode project and terminal adapters for this version")
   const code = await build.outputs[0].text()
   const paths = code.split(JSON.stringify(root).slice(1, -1)).slice(1)

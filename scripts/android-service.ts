@@ -10,10 +10,11 @@ import { gitHTTPS } from "./git-https"
 import pins from "../android/git.json"
 import { readEndpoint } from "./service"
 import { pauseTimer, runTimer } from "../tests/automation-client"
+import { continueHistory, importHistory } from "../tests/long-history-client"
 import { initialFiles, undoCheck } from "../tests/undo-client"
 import { blockedConfig, instructionCheck, terminalCheck } from "../tests/project-client"
 import { watchCheck } from "../tests/watch-client"
-import { imageCheck, imageConfig, type ImageMode } from "../tests/image-client"
+import { bmp, imageCheck, imageConfig, type ImageMode } from "../tests/image-client"
 import {
   checkCatalog,
   checkRestoredCompaction,
@@ -36,6 +37,10 @@ const { command, adb, shell, folder } = await emulator()
 async function images(api: Endpoint, directory: string, mode: ImageMode) {
   const name = "Мой снимок.png"
   const remote = `${directory}/${name}`
+  const localBmp = join(work, folder, "small.bmp")
+  const remoteBmp = `${directory}/small.bmp`
+  await Bun.write(localBmp, bmp)
+  adb("push", "-Z", localBmp, remoteBmp)
   await imageCheck(
     api,
     directory,
@@ -47,7 +52,9 @@ async function images(api: Endpoint, directory: string, mode: ImageMode) {
       return `file://${directory}/${encodeURIComponent(name)}`
     },
     async () => Buffer.from(shell("base64", `'${remote}'`), "base64"),
+    `file://${remoteBmp}`,
   )
+  assert.deepEqual(Buffer.from(shell("base64", remoteBmp), "base64"), bmp)
 }
 
 // Run outside the chat fixture. Only this disposable checkout has an initial commit.
@@ -202,6 +209,28 @@ async function exercise(api: Endpoint & { timeout: number }, directory: string) 
   )
   await checkRestoredCompaction(api, directory, "xingchi-2")
   await images(api, directory, "default")
+  // Use a non-executable command template. An edit to the referenced file alone must
+  // refresh the live catalog, even if other projects receive the event first.
+  const changes = await events(api)
+  try {
+    const ref = `${home}/config/template.txt`
+    const route = `config?location%5Bdirectory%5D=${encodeURIComponent(directory)}`
+    await push(ref, "OCM-REF-ONE")
+    const commands = { fixturelive: { template: "{file:template.txt}" } }
+    await push(`${home}/config/opencode.json`, JSON.stringify({ ...JSON.parse(config), commands }))
+    for (const expected of ["OCM-REF-ONE", "OCM-REF-TWO"]) {
+      if (expected === "OCM-REF-TWO") await push(ref, expected)
+      for (let count = 0; ; count++) {
+        assert.ok(count < 20, "Missing reference reload")
+        await changes.next("config.updated")
+        if ((await (await request(api, route)).text()).includes(expected)) break
+      }
+    }
+    console.log("Config: global file substitution refreshed on Android")
+  } finally {
+    changes.close()
+  }
+  await importHistory(api, directory)
   return id
 }
 
@@ -213,7 +242,7 @@ async function launch<T>(
   const args = [
     `cd ${home} && exec env HOME=${home} OCM_HOME=${home} TMPDIR=${home}`,
     ...["config", "data", "cache", "state"].map((name) => `XDG_${name.toUpperCase()}_HOME=${home}/${name}`),
-    "SHELL=/system/bin/sh OCM_KEY_STDIN=1 OCM_RESUME_SESSIONS=1",
+    "SHELL=/system/bin/sh OCM_KEY_STDIN=1 OCM_RESUME_SESSIONS=1 OCM_TASK_EVENTS=1",
     `PATH=${home}/bin:/system/bin:/system/xbin GIT_EXEC_PATH=${home}/bin GIT_TEMPLATE_DIR= GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_PAGER=cat`,
     `OPENCODE_RIPGREP_PATH=${home}/librg.so`,
     "./libbun.so --no-env-file --no-install --preload ./provider.fixture.ts ./server.mjs",
@@ -262,7 +291,8 @@ async function launch<T>(
   try {
     proc.stdin.write(dataKey)
     await proc.stdin.flush()
-    const ready = await readEndpoint(proc.stdout).catch(async (error) => {
+    const tasks: string[] = []
+    const ready = await readEndpoint(proc.stdout, (line) => tasks.push(line)).catch(async (error) => {
       const exit = await proc.exited
       const reason = await failure
       if (timedOut)
@@ -277,11 +307,19 @@ async function launch<T>(
     const local = adb("forward", "tcp:0", `tcp:${ready.port}`)
     assert.match(local, /^\d+$/)
     try {
-      return await run({
+      const result = await run({
         url: `http://127.0.0.1:${local}`,
         password: ready.password,
         timeout,
       })
+      for (const task of tasks)
+        assert.match(task, /^OCM_TASK (running|holding|background|waiting|question|done|failed|stopped|seen) ses_[\w-]{1,128}$/)
+      if (result && typeof result === "object" && "timer" in result && "id" in result) {
+        for (const signal of ["running", "waiting", "done", "stopped"])
+          assert.ok(tasks.includes(`OCM_TASK ${signal} ${result.id}`), signal)
+        console.log("Task pipe: execution, permission, result and interruption verified on Android")
+      }
+      return result
     } finally {
       adb("forward", "--remove", `tcp:${local}`)
     }
@@ -375,6 +413,7 @@ try {
       )
       console.log("Restart: encrypted provider entry, SQLite chat and UTF-8 file restored")
       await runTimer(api, timer)
+      await continueHistory(api)
     })
   }
 } finally {

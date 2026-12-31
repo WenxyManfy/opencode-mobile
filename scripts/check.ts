@@ -205,6 +205,22 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   }
   assert.equal(await sha(join(dir, bin)), android.bunSha256)
   const dex = readFileSync(join(dir, "classes.dex"))
+  if (Number(versionCode) >= 13) {
+    for (const name of [
+      "POST_NOTIFICATIONS",
+      "FOREGROUND_SERVICE",
+      "FOREGROUND_SERVICE_SPECIAL_USE",
+      "WAKE_LOCK",
+    ])
+      assert.ok(xml.includes(`"android.permission.${name}"`), name)
+    const agent = xml.split(/\n\s*E: service /).find((part) => part.includes('=".AgentService"'))
+    assert.ok(agent?.includes("android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"), "Missing task service")
+    assert.match(agent!.split(/\n\s*E: property /)[0], /android:exported\([^)]+\)=\(type 0x12\)0x0\b/)
+    assert.ok(server.includes("OCM_TASK_EVENTS") && server.includes("OCM_TASK "))
+    assert.ok(desktop.includes("Java_dev_ocmobile_app_preview_TaskMonitor_noticeMask"))
+    assert.ok(desktop.includes("ocmobile://session/") && desktop.includes("android-local:"))
+    assert.ok(dex.includes("Ldev/ocmobile/app/preview/AgentService;") && dex.includes("noticeMask"))
+  }
   if (Number(versionCode) >= 11) {
     assert.ok(desktop.includes("directory-picker-zip-error"), "Missing inline ZIP error")
     assert.ok(desktop.includes("projects/Workspace"), "Missing shared workspace path")

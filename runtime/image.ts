@@ -181,19 +181,21 @@ async function resize(resource: string, input: Attachment, limits: Readonly<Limi
   const angle = format === "webp" ? webpOrientation(bytes) : (png?.angle ?? 1)
   const [width, height] = angle >= 5 ? [rawHeight, rawWidth] : [rawWidth, rawHeight]
   const preserve = gif === "preserve" || webpAnimation || png?.animation
-  if (width <= maxWidth && height <= maxHeight && input.content.length <= maxBase64Bytes) {
+  const fits = width <= maxWidth && height <= maxHeight && input.content.length <= maxBase64Bytes
+  // Model messages do not accept BMP, even when its dimensions and byte count fit.
+  if (fits && format !== "bmp") {
     // Decode without replacing the original input. No thumbnails are kept.
     if (!preserve) await source.resize(1, 1).png().bytes()
     return input
   }
-  if (!autoResize || preserve) throw sizeError(width, height)
+  if ((!fits && !autoResize) || preserve) throw sizeError(width, height)
   orient(source, angle)
   const target = format === "bmp" || format === "gif" ? "png" : format
   let w = Math.min(maxWidth, Math.max(width, height))
   let h = Math.min(maxHeight, Math.max(width, height))
   let image = source
   for (let attempt = 0; attempt < 8; attempt++) {
-    image.resize(w, h, { fit: "inside", withoutEnlargement: true })
+    if (!fits || attempt > 0) image.resize(w, h, { fit: "inside", withoutEnlargement: true })
     if (target === "png") image.png()
     else if (target === "webp") image.webp({ quality: 84 })
     else image.jpeg({ quality: 84 })
@@ -206,9 +208,9 @@ async function resize(resource: string, input: Attachment, limits: Readonly<Limi
       return {
         ...input,
         mime: `image/${target}`,
-        content: Buffer.from(output).toString("base64"),
+        content: Buffer.from(output.buffer, output.byteOffset, output.byteLength).toString("base64"),
       }
-    if (meta.width === 1 && meta.height === 1) break
+    if (!autoResize || (meta.width === 1 && meta.height === 1)) break
     // Retry against the smaller copy to bound memory and preserve transparency.
     const factor = Math.min(0.8, Math.sqrt(maxBase64Bytes / encoded(output)) * 0.93)
     w = Math.max(1, Math.floor(meta.width * factor))

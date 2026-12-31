@@ -22,12 +22,14 @@ import {
 } from "../tests/chat-client"
 
 const from = Bun.argv[2] ?? "0.2.0"
-assert.ok(from === "0.2.0" || from === "0.4.1", "Expected 0.2.0 or 0.4.1")
+const archives = new Map([
+  ["0.2.0", "7f36dec72e49c209cd6fc099422b41f090acd90181547e7a5f66a759ab0bb39b"],
+  ["0.4.1", "a9221771f7348b9dd970cc3002e3ac50dafddc7739b15b346e04b5e49de726dd"],
+  ["0.4.2", "38b51f9c7d4f6b48544f14b5264c46164a7b2235e657c9ea277b13005b8f3619"],
+])
+const digest = archives.get(from)
+assert.ok(digest, `Expected ${Array.from(archives.keys()).join(", ")}`)
 const previous = join(dirname(apk), from, basename(apk))
-const digest =
-  from === "0.2.0"
-    ? "7f36dec72e49c209cd6fc099422b41f090acd90181547e7a5f66a759ab0bb39b"
-    : "a9221771f7348b9dd970cc3002e3ac50dafddc7739b15b346e04b5e49de726dd"
 assert.equal(await sha(previous), digest)
 assert.notEqual(await sha(apk), digest, "Use a different target APK")
 assert.equal(signingCertificate(previous), signingCertificate(apk), "Certificate changed")
@@ -109,7 +111,11 @@ async function recentHistory(key: Uint8Array) {
   const bundle = join(old, "assets/server.mjs")
   dirs(old)
   run(["jar", "xf", previous, "assets/server.mjs"], old)
-  assert.equal(await sha(bundle), "13a8f0ed4f8f78ceaa37f3c79823b5ae92c2e635ffd80085b883f2beea815574")
+  const serviceDigests = new Map([
+    ["0.4.1", "13a8f0ed4f8f78ceaa37f3c79823b5ae92c2e635ffd80085b883f2beea815574"],
+    ["0.4.2", "857fd7cba84ad87a6c0820af7791114fcaa774ff190ba8de81f8d31cf903feb4"],
+  ])
+  assert.equal(await sha(bundle), serviceDigests.get(from))
   const api = await launch(home, 0, true, key, bundle)
   try {
     const stream = await events(api)
@@ -129,7 +135,7 @@ async function recentHistory(key: Uint8Array) {
       await Bun.write(join(directory, "example.txt"), "Документ")
       const chat = await importLongChat(api, directory, "xingchi-2")
       const timer = await pauseTimer(api, directory)
-      return { id, chat, timer, from: "0.4.1" as const }
+      return { id, chat, timer, from: "recent" as const }
     } finally {
       stream.close()
     }
@@ -154,7 +160,7 @@ try {
       await read(`fs/read/example.txt?location%5Bdirectory%5D=${encodeURIComponent(directory)}`),
       "Документ",
     )
-    if (saved.from === "0.4.1") {
+    if (saved.from === "recent") {
       // Continue through the stored connection, with no second connect/key request.
       const stream = await events(api)
       try {

@@ -41,6 +41,22 @@ export function phoneLayout(adapt: Adapt) {
     ],
   ])
 
+  // Closing the last permission dock can precede a tool's OpenPanel by a frame.
+  // Don't refocus the hidden prompt on touch; keep keyboard-driven focus return.
+  patch("crates/session-view/src/dock/ops.rs", [
+    ["if s.dock_refocus() {", "if s.dock_refocus() && (!crate::style::narrow() || tx.by_keys()) {"],
+  ])
+  // The phone needn't reserve a whole extra row for absent activity pills.
+  // Keep the normal bottom fade and Desktop's clearance when pills are present.
+  patch("crates/session-view/src/timeline/mod.rs", [
+    [
+      "let mut stack = prep.marks.stack(",
+      `let stack_base = if crate::style::narrow() && lane == 0.0 {
+        stack_base.pb(s.fade_floor(lane).max(14.0))
+    } else { stack_base };
+    $&`,
+    ],
+  ])
   // On narrow screens the fixed-width recommendation badge otherwise runs into the Connect button.
   patch("features/settings/src/pages/providers/view.rs", [
     ["popular_row(ops, p, id, name)", "popular_row(ops, p, id, name, !s.narrow_sm())"],
@@ -98,14 +114,68 @@ export function phoneLayout(adapt: Adapt) {
     ],
   ])
   patch("features/connect/src/steps/models.rs", [['.key("connect-body")', `$&${listFocus}`]])
+  // Console device sign-in has three independently long, localized controls. A single
+  // row overflows the phone dialog; its existing vertical content scroller can hold all three.
+  patch("features/connect/src/steps/mod.rs", [
+    [
+      /let actions = (row\(\)\s*\.key\("console-actions"\)[^]*?\.child\(auth::wait_button\(p, waiting\)\));/,
+      `let compact = cfg!(target_os = "android") && rune::memo::layout_size("zoom").is_none_or(|[width, _]| width < 640.0);
+    let actions = if compact {
+        col().key("console-actions").w_full().gap(8.0)
+            .child(copy_btn.w_full())
+            .child(open_btn.w_full())
+            .child(auth::wait_button(p, waiting).w_full())
+    } else {
+        $1
+    };`,
+    ],
+  ])
   patch("features/switcher/src/actions.rs", [
     ["sw.search.focused = true;", "if !was_open { sw.search.focused = false; }"],
   ])
+  // Touch keeps the current editor (if any); only keyboard navigation requests focus.
+  const focusSearch: [string, string] = ['tx.focus("switcher-input", false);', "if tx.by_keys() { $& }"]
+  patch("features/switcher/src/tabs.rs", [focusSearch])
+  patch("features/switcher/src/scope.rs", [
+    ["sw.search = TextEdit::new(value);", "let focused = sw.search.focused;\n    $&"],
+    ["sw.search.focused = true;\n    sw.query_changed();", "sw.search.focused = focused;\n    sw.query_changed();"],
+    ["sw.search.focused = true;\n    if let Some(tx) = tx {", "if let Some(tx) = tx {"],
+    focusSearch,
+  ])
+  patch("features/switcher/src/view/entry_row.rs", [
+    [
+      ".on_press(move |s: &mut H, tx: &mut Tx| crate::run_action(s, action.clone(), tx))",
+      ".preserve_focus_on_press(s.unified_search() && matches!(&action, Action::Project { .. } | Action::AllProjects))\n        $&",
+    ],
+  ])
+  // Measure the results against the same safe area and IME clearance as the modal.
+  const ime = "opencode_ui::style::keyboard_inset() > 0.0 || opencode_ui::style::keyboard_resizes_viewport()"
+  const switcherLayout: [string | RegExp, string][] = [
+    [
+      /let win = cx\s*\.layout_size\("window"\)\s*\.or_else\(\|\| cx\.layout_size\("zoomed"\)\)\s*\.unwrap_or\(\[[^;]+\]\);/,
+      "let win = opencode_ui::widgets::dialog_window(cx, s.zoom());",
+    ],
+    [
+      "let size = DialogSize::Large;",
+      `let ime = ${ime};
+    let size = if ime && win[1] < 480.0 { DialogSize::Fullscreen } else { DialogSize::Large };`,
+    ],
+  ]
   patch("features/switcher/src/view.rs", [
+    ...switcherLayout,
     ['dlg::compact_search_row("switcher-field", search_metrics, leading, input, trailing)', `$&${listFocus}`],
   ])
-  patch("features/switcher/src/project/mod.rs", [["ps.search.focused = true;", "ps.search.focused = false;"]])
+  patch("features/switcher/src/project/mod.rs", [
+    ["ps.search.focused = true;", "ps.search.focused = false;"],
+    [
+      /ps\.search\.focused = true;(?=\s+match lit \{)/,
+      'ps.search.focused = tx.by_keys() || tx.focused() == Some("project-switcher-input");',
+    ],
+  ])
   patch("features/switcher/src/project/view.rs", [
+    ...switcherLayout,
+    ["ops.wire_back(search_back_shell(p))", "$&.preserve_focus_on_press(true)"],
+    ['drill_shell(p, &format!("psw-drill-{id}"), t!("session.new.location.worktrees"))', "$&.preserve_focus_on_press(true)"],
     [
       'dlg::compact_search_row("project-switcher-field", dlg::COMPACT_SEARCH_ROW, leading, input, None)',
       `$&${listFocus}`,
@@ -191,8 +261,30 @@ export function phoneLayout(adapt: Adapt) {
       'width < BREAKPOINT || (!cfg!(target_os = "android") && touch && height',
     ],
   ])
+  // Only elide the visible names, not the menu button's accessible label.
+  const fitName = (value: string, key: string): [string, string] => {
+    const label = `text(${value}.to_owned()).key("location-${key}").font(LABEL).color(ink).group_color(p.text)`
+    return [`${label}.single_line()`, `fit_name(${label})`]
+  }
+  patch("apps/desktop/src/shell/view/location.rs", [
+    [
+      "let mut t = row()",
+      "let fit_name = |label: El| if s.narrow() { label.truncate_middle() } else { label.single_line() };\n    $&",
+    ],
+    fitName("name", "project"),
+    fitName("w", "worktree"),
+  ])
+  // The outer region must invalidate at the same threshold as the nested tab
+  // trigger. Narrow's measured width is a Cell, so it is not a tracked read.
+  patch("apps/desktop/src/shell/view/titlebar/band.rs", [
+    ["let bar_inputs = (", "use crate::narrow::NarrowHost as _;\n    $&"],
+    ["            sidebar_open,", "$&\n            chrome_now.narrow && s.narrow_state().width() < 380.0,"],
+  ])
   patch("apps/desktop/src/shell/view/titlebar.rs", [
-    ["current.as_deref(),\n        home,", "$&\n        s.automations_shown(),"],
+    [
+      "current.as_deref(),\n        home,",
+      "$&\n        s.automations_shown(),\n        s.narrow_state().width() < 380.0,",
+    ],
     [
       "let trigger = narrow_tabs_trigger(s, p);",
       `let home = s.home_shown() && !s.settings_open();
@@ -244,20 +336,28 @@ export function phoneLayout(adapt: Adapt) {
     // session.revert.staged refreshes this entry for the usual five seconds.
     [
       /(pub fn rewound\(s: &mut App, undo: UndoRewind\) -> u64 \{[^]*?)show\(s, e, Some\(DURATION\)\)/,
-      "$1show(s, e, Some(15.0))",
+      "$1show(s, e, Some(opencode_runtime::machines::rewind::TIMEOUT_SECS + DURATION))",
     ],
     [
       'Entry::new(opencode_i18n::t!("session.rewind.toast.title"), None, false)',
       `Entry::new(match opencode_i18n::locale().id() {
             "ru" => "Возврат к сообщению",
             "en" => "Rewinding conversation",
-            _ => opencode_i18n::t!("session.rewind.toast.title"),
+            _ => opencode_i18n::t!("common.loading"),
         }, None, false)`,
     ],
   ])
   // Desktop's overlay spans the whole window on Android, including the area under the
   // IME. The last measured dock can still be below the keyboard when a toast arrives.
   patch("crates/opencode-ui/src/toast/view.rs", [
+    // The stack grows upwards. Put Undo in its bottom row from the start so a
+    // later file count doesn't move the target out from under a finger.
+    [
+      "let one_line = entry.description.is_none()",
+      `$&
+        && !(crate::style::narrow() && matches!(&entry.action,
+            Some(ToastAction::Custom(action)) if s.custom_action_meta(action).key == "toast-undo"))`,
+    ],
     [
       "let stack = stack.h(reach.max(1.0));",
       `let inset = crate::style::safe_area()[2].max(crate::style::keyboard_inset());
@@ -437,11 +537,39 @@ $&`,
       "PickerAction::Close => super::close(s, tx),",
       "$&\n        PickerAction::ImportZip => s.import_project_zip(tx),",
     ],
-    [`.key("directory-picker-header").w_full()`, `$&${listFocus}`],
+    // Give the native single-line editor the entire row. Keep the same ZIP
+    // action beside the title only when the editor would otherwise be squeezed.
     [
       "let titles = header_titles(o, p);",
-      `let compact = o.local_zip() && ops.window(host.zoom())[0] < 480.0;
+      `let window = ops.window(host.zoom());
+    let compact = window[0] < 480.0;
+    let ime = ${ime};
+    let short = (compact || ime) && window[1] < 480.0;
+    let size = if short { DialogSize::Fullscreen } else { DialogSize::Large };
+    let pad = if compact { 12.0 } else { 16.0 };
     $&`,
+    ],
+    [
+      '.key("directory-picker-header").w_full().padding(16.0).items_start().child(titles).child(close);',
+      `.key("directory-picker-header").w_full()${listFocus}.padding(pad).items_start().child(titles);`,
+    ],
+    [
+      'let path = row().key("directory-picker-path").w_full().gap(8.0).center_y().child(input);',
+      `$&
+    let (header, path) = if o.local_zip() {
+        let busy = o.importing_zip();
+        let zip = button(if busy { "ZIP…" } else { "ZIP" }, ButtonVariant::Neutral).disabled(busy);
+        let zip = ops.wire_action_btn(zip, PickerAction::ImportZip).build(k)
+            .key("directory-picker-zip").label("ZIP").min_h(40.0).focus_default(p);
+        if compact { (header.center_y().gap(12.0).child(zip), path) } else { (header, path.child(zip)) }
+    } else { (header, path) };
+    let header = header.child(close);`,
+    ],
+    [
+      'let mut body = col().key("directory-picker-body").w_full().grow(1.0).min_h(0.0).gap(12.0).pt(14.0).px(16.0).child(path);',
+      `let body = col().key("directory-picker-body").w_full();
+    let body = if short { body } else { body.grow(1.0).min_h(0.0) };
+    let mut body = body.gap(if compact { 8.0 } else { 12.0 }).pt(if compact { 10.0 } else { 14.0 }).px(pad).child(path);`,
     ],
     [
       "if !o.recent.is_empty() {",
@@ -450,15 +578,46 @@ $&`,
     }
     $&`,
     ],
+    // Wrap whole buttons, not their text. With the keyboard up keep just one
+    // scrollable strip so recents never push the folder tree off the screen.
     [
-      '.key("directory-picker-recent-list").w_full().gap(8.0).wrap()',
-      '.key("directory-picker-recent-list").w_full().min_w(0.0).gap(6.0)',
+      '.key("directory-picker-recent-list").w_full().gap(8.0).wrap();',
+      `.key("directory-picker-recent-list").w_full().min_w(0.0).gap(6.0);
+        if compact || short {
+            chips = if short { chips.scroll_x() } else { chips.gap(4.0).flex_wrap() };
+        }`,
     ],
-    [".center_y().max_w(214.0).child(avatar)", ".center_y().max_w(214.0).shrink().min_w(0.0).child(avatar)"],
+    [
+      "row().gap(6.0).center_y().max_w(214.0).child(avatar).child(text(name).font(font).color(color).truncate().shrink().min_w(0.0))",
+      `{
+                    let line = row().center_y().shrink().min_w(0.0).child(avatar);
+                    let name = text(name).font(font).color(color);
+                    if short { line.gap(4.0).child(name) }
+                    else if compact { line.gap(4.0).scroll_x().child(name) }
+                    else { line.gap(6.0).max_w(214.0).child(name.truncate().shrink().min_w(0.0)) }
+                }`,
+    ],
     [
       "let chip = ops.wire_nav_btn(chip, to).build(k);",
       `let chip = ops.wire_nav_btn(chip, to).build(k).shrink().min_w(0.0);
             let chip = if compact { chip.px(5.0) } else { chip };`,
+    ],
+    [
+      "let mut menu = menu.padding(MENU.inset).radius(MENU.radius()).fill(p.layer1).elevate(p.floating);",
+      `$&
+            if compact {
+                menu = menu.w_full().max_h((window[1] * 0.2).min(144.0)).scroll(rune::ScrollSpec { stick_bottom: false });
+            }`,
+    ],
+    [
+      "let item = item.w_full().h(MENU.row_h).px(8.0)",
+      `let item = if compact { item.min_h(MENU.row_h).py(4.0) } else { item.h(MENU.row_h) };
+                let item = item.w_full().px(8.0)`,
+    ],
+    [
+      "menu = menu.child(item.child(text(project.name.clone()).font(UI).color(p.text).truncate()));",
+      `let name = text(project.name.clone()).font(UI).color(p.text);
+                menu = menu.child(item.child(if compact { name.shrink().min_w(0.0).wrap_anywhere() } else { name.truncate() }));`,
     ],
     [
       "let crumbs = breadcrumbs(&b.root, &o.home);",
@@ -469,35 +628,71 @@ $&`,
     ],
     ['let mut nav = row().role("navigation")', 'let mut nav = row().w_full().min_w(0.0).role("navigation")'],
     [
+      "for (i, (label, path)) in crumbs.into_iter().enumerate() {",
+      "if compact { nav = nav.scroll_x(); }\n        $&",
+    ],
+    [
       `let crumb = ops.wire_nav_btn(button(label, ButtonVariant::Ghost).help(path.clone()), path);
             nav = nav.child(crumb.build(k).focus_default(p));`,
       `let entry = button(label.clone(), ButtonVariant::Ghost).help(path.clone())
                 .label_with(move |font, color| text(label).font(font).color(color).truncate().shrink().min_w(0.0));
-            let entry = ops.wire_nav_btn(entry, path).build(k).focus_default(p).shrink().min_w(0.0);
-            nav = nav.child(if compact { entry.px(4.0) } else { entry });`,
+            let entry = ops.wire_nav_btn(entry, path).build(k).focus_default(p).min_w(0.0);
+            nav = nav.child(if compact { entry.px(4.0) } else { entry.shrink() });`,
     ],
-    [".child(selection_label(o, p))", ".child(selection_label(o, p, compact))"],
-    ["fn selection_label(o: &Open, p: &Pal)", "fn selection_label(o: &Open, p: &Pal, compact: bool)"],
-    // The footer can fit just one name at 360 pt. Keep the full path in the input and tooltip.
+    // Never shorten the editable value. Show the verified path separately,
+    // with its leaf visible even when it needs more than two lines.
     [
-      "let selection = picked.as_deref().map(|r| super::shorten(r, &o.home)).unwrap_or_default();",
-      `let selection = picked.as_deref().map(|path| {
-        if compact && path != o.home && super::parent_of(path) != o.home {
-            let name = opencode_kit::path::basename(path);
-            if !name.is_empty() { return name.to_owned(); }
-        }
-        super::shorten(path, &o.home)
-    }).unwrap_or_default();`,
+      "let picked = o.pickable().is_some();",
+      "let selection = o.pickable();\n    let picked = selection.is_some();",
     ],
     [
-      'let path = row().key("directory-picker-path").w_full().gap(8.0).center_y().child(input);',
-      `$&
-    let path = if o.local_zip() {
-        let busy = o.importing_zip();
-        let zip = button(if busy { "ZIP…" } else { "ZIP" }, ButtonVariant::Neutral).disabled(busy);
-        path.child(ops.wire_action_btn(zip, PickerAction::ImportZip).build(k)
-            .key("directory-picker-zip").label("ZIP").min_h(40.0).focus_default(p))
-    } else { path };`,
+      'row().key("directory-picker-footer").w_full().padding(16.0).gap(8.0).center_y().child(selection_label(o, p)).child(cancel).child(select)',
+      `if compact {
+        let actions = row().w_full().justify_end().gap(8.0).flex_wrap().child(cancel).child(select);
+        col().key("directory-picker-footer").w_full().padding(pad).gap(6.0)
+            .children(selection.map(|dir| {
+                col().key("directory-picker-selection-scroll").w_full().max_h(32.0)
+                    .scroll(rune::ScrollSpec { stick_bottom: true })
+                    .child(text(super::display(&dir, &o.home)).key("directory-picker-selection")
+                        .w_full().dir(Direction::Ltr).font(UI).color(p.muted).wrap_anywhere())
+            })).child(actions)
+    } else { $& }`,
+    ],
+    // Scroll the whole clipped surface, including the footer, without reparenting
+    // the focused input when the keyboard appears. Keep the outer shadow intact.
+    [
+      "let card = col()",
+      `let content = col().w_full().key("directory-picker-scroll").max_h(size.height(window[1]));
+    let content = if short { content.scroll(rune::ScrollSpec { stick_bottom: false }) } else { content };
+    $&`,
+    ],
+    ["col()\n                .w_full()\n                .clip_rounded(12.0)", "content.clip_rounded(12.0)"],
+    [
+      "DialogSize::Large, Fit::Content, ops.window(host.zoom()), card)",
+      "size, Fit::Content, window, card)",
+    ],
+    [
+      "let label = text(display).font(UI).color(if lit { p.text } else { p.muted }).truncate().dir(Direction::Ltr);",
+      `let label = text(display).font(UI).color(if lit { p.text } else { p.muted }).dir(Direction::Ltr);
+    let label = if opencode_ui::style::narrow() { label.shrink().min_w(0.0).truncate_head() } else { label.truncate() };`,
+    ],
+  ])
+  // The narrow Files view has no floating sidebar toggle. Reclaim its 54 pt
+  // inset for the actual path, without moving the wide pane's controls.
+  patch("features/files/src/view.rs", [
+    [
+      "let filter_box = chrome::filter_field(",
+      "let header = if opencode_ui::style::narrow() { header.pl(16.0) } else { header };\n    $&",
+    ],
+  ])
+  patch("features/files/src/viewer/inner.rs", [
+    [
+      ".pl(if sidebar_open { 12.0 } else { TOGGLE_INSET })",
+      ".pl(if sidebar_open || opencode_ui::style::narrow() { 12.0 } else { TOGGLE_INSET })",
+    ],
+    [
+      "if !sidebar_open && dir_part.is_none() {",
+      "if opencode_ui::style::narrow() { crumb = crumb.scroll_x(); }\n    $&",
     ],
   ])
   patch("plugins/review/init.js", [[`order: 10, kind: "tab"`, `$&, icon: "review"`]])
@@ -530,6 +725,10 @@ $&`,
   ])
   patch("apps/desktop/src/surfaces/review/mod.rs", [
     ["impl ReviewHost for App {", "$&\n    fn narrow_review(&self) -> bool { self.narrow() }"],
+    [
+      "self.composer.focused = saved_focus.0;",
+      "self.composer.focused = saved_focus.0 && !(self.narrow() && self.narrow_view() == REVIEW_KEY);",
+    ],
   ])
   patch("features/review/src/focus.rs", [
     [
@@ -604,6 +803,17 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
   ])
   patch("features/review/src/mobile/mod.rs", [
     ["mod flat;", "$&\npub(crate) use flat::reveal_file;"],
+    // Give the totals a real gap on both sides. Shrink the labels, not the
+    // counters or touch targets, when a large diff needs more digits.
+    ['.key("narrow-review-header")', "$&\n        .gap(6.0)"],
+    [/\.px\(if touch \{ 12\.0 \} else \{ 9\.0 \}\)/g, ".px(if touch { 8.0 } else { 9.0 })"],
+    [".gap(20.0)\n        .center_y()", ".gap(8.0)\n        .center_y()"],
+    ['.key("open-file")', "$&\n        .shrink()"],
+    ['text(t!("ui.sessionReview.openFile")).font(BUTTON).color(p.text)', "$&.truncate().shrink().min_w(0.0)"],
+    [
+      ".py(if touch { 4.0 } else { 8.0 })\n        .px(12.0)\n        .gap(12.0)",
+      ".py(if touch { 4.0 } else { 8.0 })\n        .px(12.0)\n        .gap(6.0)",
+    ],
     // A ready background summary can contain just `src/` and no file rows. Wait for
     // the full diff before showing the empty message, and surface a failed read.
     [
@@ -691,16 +901,39 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
       "fn home_shown(&self) -> bool {",
       "fn automations_shown(&self) -> bool { *self.route == Route::Automations }\n\n    $&",
     ],
+    // A tab press and a foreground plugin OpenPanel use different entry paths.
+    [
+      "crate::plugin_host::native::diff::open_review(self, session_id);",
+      `if self.composer.focused { self.composer.focused = false; }
+            if tx.focused() == Some("prompt") { tx.blur(); }
+            $&`,
+    ],
+    [
+      "if placed {\n            if self.narrow_view() != CONVERSATION",
+      `if placed {
+            if self.narrow_view() == crate::review::REVIEW_KEY && self.composer.focused {
+                self.composer.focused = false;
+            }
+            if self.narrow_view() != CONVERSATION`,
+    ],
   ])
   patch("features/narrow/src/tabs.rs", [
     [
       'None if s.home_shown() => t!("home.title").to_owned(),',
       'None if s.automations_shown() => t!("automations.title").to_owned(),\n        $&',
     ],
+    // The project badge is already visible on the session toolbar just below.
     [
       '.child(row().key("avatar").size(16.0, 16.0).center().child(lead))',
-      '.children((!s.automations_shown()).then(|| row().key("avatar").size(16.0, 16.0).center().child(lead)))',
+      `.children((!s.automations_shown() && (s.narrow_state().width() >= 380.0 || tab.as_ref().is_none_or(|t| t.is_draft)))
+            .then(|| row().key("avatar").size(16.0, 16.0).center().child(lead)))`,
     ],
+    ["if home { p.text } else { p.faint }", "if home { p.text } else { p.muted }"],
+    ["if home { p.icon } else { p.icon_faint }", "if home { p.icon } else { p.icon_muted }"],
+    ["s.search_label(), p.faint, p.icon_faint", "s.search_label(), p.muted, p.icon_muted"],
+    ['t!("sidebar.settings"), p.faint, p.icon_faint', 't!("sidebar.settings"), p.muted, p.icon_muted'],
+    ['t!("sidebar.help"), p.faint, p.icon_faint', 't!("sidebar.help"), p.muted, p.icon_muted'],
+    ["icon(&ic::XMARK_SMALL, 16.0).color(p.icon_faint)", "icon(&ic::XMARK_SMALL, 16.0).color(p.icon_muted)"],
     [".px(8.0)\n        .gap(8.0)", ".px(6.0)\n        .gap(5.0)"],
     ["const DRAWER_MT: f32 = 8.0;", "const DRAWER_MT: f32 = 0.0;"],
     ["const DRAWER_GAP: f32 = 8.0;", "const DRAWER_GAP: f32 = 3.0;"],
@@ -781,6 +1014,17 @@ $&`,
             }`,
     ],
   ])
+  // Anchor to the whole composer on phones, not its last row. This leaves the
+  // draft readable while picking an agent or model. Keep the project trigger.
+  patch("crates/opencode-pickers/src/view.rs", [
+    [
+      "pop::place(knobs, menu, kind.key(), Side::Top, Align::Start, 6.0)",
+      `let anchor = if kind != Kind::Project && opencode_ui::style::narrow() && rune::memo::layout_size("composer").is_some() {
+        "composer"
+    } else { kind.key() };
+    pop::place(knobs, menu, anchor, Side::Top, Align::Start, 6.0)`,
+    ],
+  ])
   patch("crates/opencode-pickers/src/presets/view.rs", [
     [/pub\(super\) fn alt_label\(\)[^]*?\n}\n/, ""],
     [
@@ -794,6 +1038,13 @@ $&`,
     let win_h = (win_h - top - bottom.max(opencode_ui::style::keyboard_inset())).max(0.0);`,
     ],
     ["LIST_MAX_H.min(win_h * 0.5).max(120.0)", "LIST_MAX_H.min(win_h * 0.54).max(64.0)"],
+    [
+      "let anchored = pop::place_pinned(ops.knobs(), surface, Kind::Model.key(), ops.presets_side(), Align::Start, 6.0)",
+      `let anchor = if opencode_ui::style::narrow() && rune::memo::layout_size("composer").is_some() {
+        "composer"
+    } else { Kind::Model.key() };
+    let anchored = pop::place_pinned(ops.knobs(), surface, anchor, ops.presets_side(), Align::Start, 6.0)`,
+    ],
     [
       "row().w_full().pt(7.0).px(7.0).center_y().child(input)",
       `$&.gap(3.0)

@@ -3,6 +3,10 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { runInNewContext } from "node:vm"
 import { phoneLayout } from "../scripts/phone-layout"
+import { taskLinks } from "../scripts/task-links"
+import { touchFixes } from "../scripts/touch-fixes"
+import { mobileLocale } from "../scripts/mobile-locale"
+import { mobileAttachments } from "../scripts/mobile-attachments"
 import { documents } from "../scripts/documents"
 import { preserveHiddenKeyboard, wordmark } from "../scripts/dex"
 import { root } from "../scripts/native"
@@ -26,21 +30,129 @@ test("rotation respects a dismissed keyboard and a new tap can show it again", (
   expect(view).toContain("accessibilityManager?.isTouchExplorationEnabled != true")
 })
 
+// Exercise the adapter on the pinned file, including paths not yet patched by phoneLayout.
+function phoneSource(path: string) {
+  let src = readFileSync(join(root, "upstream/opencode/packages/desktop", path), "utf8")
+  phoneLayout((file, change) => {
+    if (file === path) src = change(src)
+  })
+  return src
+}
+
+test("switching search tabs by touch does not request the keyboard; keyboard navigation still does", () => {
+  const tabs = phoneSource("features/switcher/src/tabs.rs")
+  expect(tabs.match(/.*tx\.focus\("switcher-input".*/)?.[0].trim()).toBe(
+    'if tx.by_keys() { tx.focus("switcher-input", false); }',
+  )
+  expect(phoneSource("features/switcher/src/view/tabs.rs")).toContain(".preserve_focus_on_press(true)")
+  expect(phoneSource("features/switcher/src/actions.rs")).toContain("if !was_open { sw.search.focused = false; }")
+})
+
+test("the project filter preserves editing across query replacement without focusing a dormant search", () => {
+  const scope = phoneSource("features/switcher/src/scope.rs")
+  const edit = scope.slice(scope.indexOf("fn set_input("), scope.indexOf("fn reset_list("))
+  expect(edit).toContain("let focused = sw.search.focused;")
+  expect(edit).toContain("sw.search.focused = focused;")
+  expect(scope).not.toContain("sw.search.focused = true;")
+  expect(scope).toContain('if tx.by_keys() { tx.focus("switcher-input", false); }')
+  expect(scope).toContain('tx.scroll_to_y("switcher-scroll", 0.0)')
+})
+
+test("worktree drill and Back restore the active row without forcing the project keyboard", () => {
+  const project = phoneSource("features/switcher/src/project/mod.rs")
+  const focus = project.slice(project.indexOf("location::Effect::Focus(lit)"), project.indexOf("location::Effect::Close =>"))
+  expect(focus).toContain('ps.search.focused = tx.by_keys() || tx.focused() == Some("project-switcher-input");')
+  expect(focus).toContain("Some(key) => open.active.set(key)")
+  expect(focus).toContain("None => open.active.clear()")
+  expect(project).not.toContain("ps.search.focused = true;")
+  expect(project).toContain("ps.search.focus = query.len();")
+})
+
+for (const path of ["features/switcher/src/view.rs", "features/switcher/src/project/view.rs"]) {
+  test(`${path} sizes its results and modal from the same keyboard-free window`, () => {
+    const view = phoneSource(path)
+    expect(view.match(/let win = [^;]+;/)?.[0]).toBe("let win = opencode_ui::widgets::dialog_window(cx, s.zoom());")
+    expect(view).toContain("if ime && win[1] < 480.0 { DialogSize::Fullscreen } else { DialogSize::Large }")
+    expect(view).toContain("size.height(win[1])")
+    expect(view).toContain("p, size, win,")
+  })
+}
+
+test("a wide folder picker can scroll past the tree to its actions above a landscape IME", () => {
+  const folder = phoneSource("features/projects/src/remote_picker/view.rs")
+  // These two emitted Rust comparisons also work as JS; use the actual adapter output, not a copy.
+  const compact = folder.match(/let compact = (.*);/)![1]
+  const short = folder.match(/let short = (.*);/)![1]
+  for (const [width, height, ime, expected] of [
+    [800, 156, true, true],
+    [800, 360, false, false],
+    [390, 410, false, true],
+    [800, 480, true, false],
+  ] as const) {
+    expect(runInNewContext(`let compact = ${compact}; ${short}`, { window: [width, height], ime })).toBe(expected)
+  }
+  expect(folder).toContain("opencode_ui::style::keyboard_inset() > 0.0 || opencode_ui::style::keyboard_resizes_viewport()")
+  expect(folder).toContain("if short { chips.scroll_x() }")
+  expect(folder).toContain('key("directory-picker-scroll").max_h(size.height(window[1]))')
+  expect(folder).toContain("size, Fit::Content, window, card)")
+})
+
+test("the narrow location trigger keeps both ends of project and worktree names and its full accessible label", () => {
+  const location = phoneSource("apps/desktop/src/shell/view/location.rs")
+  expect(location.match(/fit_name\(text\(.*?\.key\("location-(?:project|worktree)"\)/g) ?? []).toHaveLength(2)
+  expect(location).toContain("if s.narrow() { label.truncate_middle() } else { label.single_line() }")
+  expect(location).toContain(".label(label.clone())")
+  expect(location).toContain(".menu_button(TRIGGER,")
+})
+
+test("the Android session tabs rove independently of the project and do not open More on arrow focus", () => {
+  const view = phoneSource("features/narrow/src/session.rs")
+  const bar = view.slice(view.indexOf("fn tabs<"), view.indexOf("fn view(host:"))
+  expect(bar).toMatch(/\.role\("tablist"\)\s*\.focus_group\(\)/)
+  expect(bar).toMatch(/s\.location_trigger\(p, id\)[\s\S]*?\.map\(\|t\| t\.focus_group_item\(false\)/)
+  expect(bar).toContain('.role("tab")')
+  expect(bar).toContain(".focus_selected(selected)")
+  const more = bar.slice(bar.indexOf('"narrow-view-more"'))
+  expect(more).toContain(".no_focus_follows()")
+  expect(more).toContain("MoreEvent::Open")
+})
+
 test("Android view edits apply once per file to the pinned Desktop", () => {
   const files = new Map<string, string>()
-  phoneLayout((path, change) => {
+  const mobile = (path: string, change: (src: string) => string) => {
     expect(files.has(path)).toBe(false)
     const original = readFileSync(join(root, "upstream/opencode/packages/desktop", path), "utf8")
     const adapted = change(original)
     expect(adapted !== original).toBe(true)
     files.set(path, adapted)
-  })
+  }
+  phoneLayout(mobileLocale(touchFixes(mobile)))
+  taskLinks(mobile)
+  mobileAttachments(mobile)
+  const links = files.get("apps/desktop/src/workspace/system/deep_links/session.rs")!
+  expect(links).toContain('strip_prefix("android-local:")')
+  expect(links).toContain("keys.retain(|(_, server)| Some(server.base.as_str()) == endpoint.as_deref())")
+  expect(links).toContain("s.select_narrow_view(&session_id, crate::narrow::CONVERSATION, tx)")
+  const prefs = files.get("features/session-menu/src/preferences.rs")!
+  expect(prefs).toContain("pub fn android_muted(endpoint: &str)")
+  expect(prefs).toContain("server == ServerKey::SIDECAR || server == endpoint")
+  const ru = JSON.parse(files.get("crates/opencode-i18n/locales/rune/ru.json")!)
+  expect(ru["rune.permission.edit"]).toBe("Изменить этот файл?")
+  expect(ru["rune.permission.tool"]).toContain("{{action}}")
+  expect(files.get("features/composer-input/src/attachments/transfer.rs")).toContain("MAX_BYTES as u64 + 1")
+  expect(files.get("features/composer-input/src/attachments/handles.rs")).toContain("n != bytes.len() as u64")
+  expect(files.get("crates/opencode-kit/src/client/upload.rs")).toContain("let name = document_name(name)")
   expect(files.get("features/narrow/src/sheet.rs")).toContain(".anchored_fit(")
   expect(files.get("features/narrow/src/sheet.rs")).not.toContain("draggable_sheet(")
   expect(files.get("features/narrow/src/tabs.rs")).toContain(
     's.automations_shown() => t!("automations.title")',
   )
   expect(files.get("apps/desktop/src/shell/view/titlebar.rs")).toContain("s.automations_shown(),")
+  expect(files.get("apps/desktop/src/shell/view/titlebar/band.rs")).toContain("s.narrow_state().width() < 380.0")
+  expect(files.get("features/narrow/src/session.rs")).toContain('t!("ui.sessionReview.title.git")')
+  const label = files.get("crates/session-view/src/activity/label.rs")!
+  expect(label).toContain('matches!(t.name, "patch" | "apply_patch")')
+  expect(label).toContain('clause("pending-patch", None, t!("ui.tool.patch").to_owned())')
   expect(files.get("features/tips/src/queue.rs")).toContain(
     'Tip::Browse => !cfg!(target_os = "android") && !installed.browse',
   )
@@ -64,9 +176,15 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
   expect(policy).toContain("walked[anchor.len()..]")
   expect(policy).toContain("libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY")
   expect(folder).toContain("wire_nav_btn(chip, to).build(k).shrink().min_w(0.0)")
-  expect(folder).toContain("o.local_zip() && ops.window(host.zoom())[0] < 480.0")
-  expect(folder).toContain("ops.wire_nav_btn(entry, path).build(k).focus_default(p).shrink().min_w(0.0)")
-  expect(folder).toContain("let name = opencode_kit::path::basename(path)")
+  expect(folder).toContain("let window = ops.window(host.zoom())")
+  expect(folder).toContain("let compact = window[0] < 480.0")
+  expect(folder).toContain("if compact { (header.center_y().gap(12.0).child(zip), path) }")
+  expect(folder).toContain("ops.wire_nav_btn(entry, path).build(k).focus_default(p).min_w(0.0)")
+  expect(folder).toContain("if compact { nav = nav.scroll_x(); }")
+  expect(folder).toContain('key("directory-picker-selection-scroll")')
+  expect(folder).toContain("text(super::display(&dir, &o.home))")
+  expect(folder).toContain(".dir(Direction::Ltr).font(UI).color(p.muted).wrap_anywhere()")
+  expect(folder).toContain("stick_bottom: true")
   expect(folder).toContain("chosen = chosen.help(full)")
   expect(files.get("apps/desktop/src/workspace/lifecycle/launch/onboarding.rs")).toContain(
     'join("projects/Workspace")',
@@ -110,7 +228,8 @@ test("Android view edits apply once per file to the pinned Desktop", () => {
     "*attempt == undo.attempt && message == target && revert.expected().is_none()",
   )
   expect(files.get("apps/desktop/src/shell/chrome/status_toast.rs")).toContain("Возврат к сообщению")
-  expect(files.get("apps/desktop/src/shell/chrome/status_toast.rs")).toContain("show(s, e, Some(15.0))")
+  expect(files.get("apps/desktop/src/shell/chrome/status_toast.rs")).toContain("rewind::TIMEOUT_SECS + DURATION")
+  expect(files.get("apps/desktop/src/shell/chrome/status_toast.rs")).toContain('opencode_i18n::t!("common.loading")')
   const narrowTerminal = files.get("features/terminal-surface/src/narrow.rs")!
   expect(narrowTerminal).toContain("ops.failed_pane(p, &state.wk, size)")
   expect(narrowTerminal).toContain("grid::render_narrow_terminal_pane(self, p, wk, None, size,")

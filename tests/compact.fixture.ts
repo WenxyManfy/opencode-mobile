@@ -89,8 +89,8 @@ try {
   const session = await host.sessions.create({
     location: { directory: home },
     title: "Local compaction check",
-    model,
   })
+  assert.equal(session.model, undefined, "exercise the configured default without a session override")
   const query = { sessionID: session.id }
   const started = Promise.withResolvers<void>()
   const monitor = new AbortController()

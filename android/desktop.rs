@@ -3,9 +3,67 @@ use super::{
     App, appearance, glyph_masks, init_features, launch, plugin_host, rune_app, spec, storage,
 };
 use rune::AppSpec;
+use rune_core::android_ffi::{JNIEnv, jobject, jstring};
+use std::collections::BTreeSet;
+use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
 
 mod project_zip;
 mod import;
+
+// The Android main thread receives events while Rune is suspended. Copy only the
+// local preferences and the IDs affected by a muted parent, never chat content.
+static NOTICES: Mutex<Option<(i32, BTreeSet<String>)>> = Mutex::new(None);
+static NOTICE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn sync_notices(s: &App, force: bool) {
+    use opencode_feature_session_menu::preferences;
+    let p = s.settings.notify;
+    let mask = i32::from(p.agent) | (i32::from(p.errors) << 1)
+        | (i32::from(p.permissions) << 2) | (i32::from(p.questions) << 3);
+    let generation = preferences::current_generation();
+    let stamp = (generation << 4) | mask as u64;
+    if generation == 0 || (!force && NOTICE_GENERATION.load(Ordering::Relaxed) == stamp) { return; }
+    let Ok(endpoint) = std::env::var("OPENCODE_SERVER_URL") else { return };
+    let Some(mut muted) = preferences::android_muted(&endpoint) else { return };
+    if !muted.is_empty() {
+        let server = crate::servers::runtime::active(s);
+        if server.is_sidecar() || server.as_str() == endpoint {
+            for info in s.sessions.iter().filter(|i| i.parent.is_some()) {
+                if muted.contains(s.root_of(&info.id)) { muted.insert(info.id.to_string()); }
+            }
+        }
+    }
+    *NOTICES.lock().unwrap_or_else(|e| e.into_inner()) = Some((mask, muted));
+    NOTICE_GENERATION.store(stamp, Ordering::Relaxed);
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_ocmobile_app_preview_TaskMonitor_noticeMask(
+    env: *mut JNIEnv, _monitor: jobject, session: jstring,
+) -> i32 {
+    if env.is_null() || session.is_null() { return 0; }
+    // SAFETY: the VM passes a live JNIEnv and a local String reference. Copy the
+    // bounded UTF-16 ID and release it before taking any Rust lock.
+    let id = unsafe {
+        let jni = &**env;
+        let (Some(size), Some(get), Some(release)) = (jni.GetStringLength, jni.GetStringChars, jni.ReleaseStringChars) else { return 0 };
+        let n = size(env, session);
+        if !(5..=132).contains(&n) { return 0; }
+        let data = get(env, session, std::ptr::null_mut());
+        if data.is_null() { return 0; }
+        let copy = String::from_utf16(std::slice::from_raw_parts(data, n as usize));
+        release(env, session, data);
+        let Ok(id) = copy else { return 0 };
+        id
+    };
+    let state = NOTICES.lock().unwrap_or_else(|e| e.into_inner());
+    match state.as_ref() {
+        None => -1,
+        Some((_, muted)) if muted.contains(&id) => 0,
+        Some((mask, _)) => *mask,
+    }
+}
 
 pub(crate) fn import_zip(s: &mut App, tx: &mut rune::Tx) {
     import::pick(s, tx);
@@ -67,13 +125,24 @@ fn start() {
         let browser = launch::browser_waker(handle.clone());
         handle.update_if(move |s, tx| {
             s.hydrate_deferred_launch();
+            sync_notices(s, true);
             storage::presented();
             s.launch.inbox_wake = Some(wake);
             s.workspace_panes.browser.host.set_message_waker(browser);
             launch::ready(s, tx)
         });
     })
+    .on_open_url(|s, url, tx| {
+        if let Some(id) = url.strip_prefix("ocmobile://session/")
+            && id.starts_with("ses_") && (5..=132).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            let product = launch::product();
+            crate::deep_links::open(s, &format!("{}://session/{id}", product.scheme()), tx);
+        }
+    })
     .on_focus(|s, focused, tx| {
+        sync_notices(s, true);
         s.window.focused = focused;
         if focused {
             crate::notifications::seen_routed(s);
@@ -84,6 +153,7 @@ fn start() {
     })
     .on_frame_observation_when(observations.gate(), move |ev| observations.observe(ev))
     .on_frame_drawn(|rt| {
+        sync_notices(&rt.state, false);
         appearance::confirm_renderer_frame(rt.state.active_renderer(), rt.render_tier());
         crate::shell::perf::on_frame_drawn(rt);
         crate::view::pose::on_frame_drawn(&rt.state);

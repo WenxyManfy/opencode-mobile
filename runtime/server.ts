@@ -6,6 +6,7 @@ import { mkdir, realpath } from "node:fs/promises"
 import { join } from "node:path"
 import versions from "../versions.json"
 import { initCredentials } from "./credentials"
+import { taskPipeReady } from "./task-events"
 
 const home = process.env.OCM_HOME
 if (!home || (await realpath(home)) !== (await realpath(process.cwd())))
@@ -74,6 +75,7 @@ await Effect.runPromise(
       if (!("port" in server.address)) throw Error("Expected loopback service")
       // This pipe is private to the launcher. Never log or persist its contents.
       process.stdout.write(`OCM_READY ${server.address.port} ${password}\n`)
+      taskPipeReady()
       yield* Effect.raceFirst(
         server.shutdown,
         Effect.promise(() => closed),

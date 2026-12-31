@@ -1,6 +1,6 @@
 {
   "name": "opencode-mobile-port",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "scripts": {
     "build": "bun scripts/build.ts",
@@ -12,6 +12,7 @@
     "test:archive": "bun scripts/check-archive.ts",
     "test:android": "bun scripts/android-service.ts",
     "test:app": "bun scripts/android-app.ts",
+    "test:tasks": "bun scripts/test-task-flow.ts",
     "test:display": "bun scripts/android-display.ts",
     "test:paths": "bun scripts/android-paths.ts",
     "test:storage": "bun scripts/android-storage.ts",

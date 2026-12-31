@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.ocmobile.app.preview" android:versionCode="12" android:versionName="0.4.2-preview">
+    package="dev.ocmobile.app.preview" android:versionCode="13" android:versionName="0.4.3-preview">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application android:label="OpenCode" android:icon="@drawable/launcher" android:appComponentFactory="dev.ocmobile.app.preview.ActivityFactory"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false" android:usesCleartextTraffic="false"
@@ -21,6 +25,10 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection">
             <meta-data android:name="dev.rune.lib_name" android:value="opencode_mobile" />
         </activity>
+        <service android:name=".AgentService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Run a user-started coding agent and local build tools to completion; wait for user decisions on project edits." />
+        </service>
         <provider android:name="dev.rune.RuneClipboardProvider" android:authorities="dev.ocmobile.app.preview.rune.clipboard"
             android:exported="false" android:grantUriPermissions="true" />
         <provider android:name="dev.rune.RuneShareProvider" android:authorities="dev.ocmobile.app.preview.rune.share"

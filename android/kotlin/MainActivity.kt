@@ -84,6 +84,7 @@ private object Core {
             put("OPENCODE_RIPGREP_PATH", File(libraries, "librg.so").absolutePath)
             put("OCM_KEY_STDIN", "1")
             put("OCM_RESUME_SESSIONS", "1")
+            put("OCM_TASK_EVENTS", "1")
             put("OCM_PORT",ctx.getSharedPreferences("service",0).getInt("port",0).toString())
         }
         builder.redirectError(File("/dev/null"))
@@ -115,9 +116,19 @@ private object Core {
             Os.setenv("OPENCODE_SERVER_URL", "http://127.0.0.1:$port", true)
             Os.setenv("OPENCODE_SERVER_PASSWORD", match.groupValues[2], true)
             child = proc
+            handler.post { TaskMonitor.attach(ctx, proc) }
             Log.i("OpenCode", "Local service ready")
             thread(name="opencode-output", isDaemon=true) {
-                runCatching { output.use { while(it.readLine()!=null) {} } }
+                runCatching {
+                    output.useLines { lines ->
+                        lines.forEach { line ->
+                            if (line.startsWith("OCM_TASK ") && line.length <= 160) {
+                                handler.post { TaskMonitor.receive(ctx, proc, line) }
+                            }
+                        }
+                    }
+                }
+                handler.post { TaskMonitor.detach(ctx, proc) }
                 val code = proc.waitFor()
                 Log.w("OpenCode", "Local service stopped ($code)")
             }
@@ -136,21 +147,22 @@ class MainActivity : Activity() {
         if (!Core.running()) {
             setContentView(LaunchWordmark.begin(this))
         }
-        boot()
+        // Bind a notification tap to this launch. Only an explicit retry may reuse it.
+        boot(TaskMonitor.takeTarget(this) ?: Intent(this, DesktopActivity::class.java))
     }
-    private fun boot() {
+    private fun boot(target: Intent) {
         thread(name="opencode-boot") {
             val started = runCatching { Core.start(applicationContext) }
                 .onFailure { Log.e("OpenCode", "Startup: ${it.javaClass.simpleName}") }.isSuccess
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (started) {
-                    startActivity(Intent(this, DesktopActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION))
+                    startActivity(target.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION))
                     finish()
                 } else {
                     getSharedPreferences("service",0).edit().remove("port").apply()
                     AlertDialog.Builder(this).setTitle("OpenCode").setMessage("Не удалось запустить локальную службу OpenCode.")
-                        .setPositiveButton("Повторить") { _, _ -> boot() }
+                        .setPositiveButton("Повторить") { _, _ -> boot(target) }
                         .setNegativeButton("Закрыть") { _, _ -> finish() }.setOnCancelListener { finish() }.show()
                 }
             }
@@ -170,6 +182,9 @@ class ActivityFactory : AppComponentFactory() {
 class RestartActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(null)
+        // Only this replacement of the non-exported DesktopActivity accepts a tap.
+        // MainActivity is a public launcher and never forwards external extras or URLs.
+        TaskMonitor.rememberTap(intent)
         startActivity(Intent(this, MainActivity::class.java))
         finish()
     }
@@ -186,6 +201,7 @@ class DesktopActivity : RuneActivity() {
         runeView.onFirstFrame = {
             LaunchWordmark.finish()
             Log.i("OpenCode", "Desktop first frame presented")
+            TaskMonitor.drain(applicationContext)
         }
     }
 
@@ -205,8 +221,22 @@ class DesktopActivity : RuneActivity() {
     override fun onResume() {
         super.onResume()
         if (!Core.running()) {
+            TaskMonitor.rememberTap(intent)
             startActivity(Intent(this, MainActivity::class.java))
             finish()
+        } else {
+            if (intent?.action == Intent.ACTION_VIEW) setIntent(Intent(this, DesktopActivity::class.java))
+            TaskMonitor.resume(this)
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        TaskMonitor.pause(this)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (Core.running() && intent.action == Intent.ACTION_VIEW) setIntent(Intent(this, DesktopActivity::class.java))
     }
 }
