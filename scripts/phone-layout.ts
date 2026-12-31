@@ -6,6 +6,86 @@ import { previewMenuEdits } from "./web-preview"
 // Only the disposable Android copy changes. Keep the same Desktop views, actions and translations.
 type Adapt = (path: string, change: (src: string) => string) => void
 
+const narrowScope = String.raw`
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NarrowMenuScope {
+    page: Page,
+    active_server: opencode_kit::servers::ServerKey,
+    selected_server: opencode_kit::servers::ServerKey,
+    live_base: Option<String>,
+    project_id: Option<String>,
+}
+
+fn narrow_menu_scope(host: &dyn SettingsHost) -> NarrowMenuScope {
+    let page = host.settings_pages().page.clone();
+    let project_id = match &page {
+        Page::Project(dir, _) => host.project_at(dir).filter(|p| !p.id.is_empty()).map(|p| p.id.clone()),
+        _ => None,
+    };
+    NarrowMenuScope { page, active_server: host.active_server_key(),
+        selected_server: host.settings_pages().server.key.clone(),
+        live_base: host.live_server_base().filter(|base| !base.is_empty()), project_id }
+}
+
+fn narrow_menu_pages(opened: &Page, global: impl FnOnce() -> Vec<Vec<Page>>) -> Vec<Vec<Page>> {
+    match opened {
+        Page::Project(dir, _) => vec![pages::project::Tab::ALL.iter()
+            .map(|tab| Page::Project(dir.clone(), *tab)).collect()],
+        _ => global(),
+    }
+}
+
+fn narrow_page_pick(opened: &NarrowMenuScope, current: &NarrowMenuScope,
+    picked: Option<&str>, visible: bool) -> Option<Page> {
+    let id = picked?;
+    if !visible || current != opened { return None; }
+    match &opened.page {
+        Page::Project(dir, _) => {
+            // A server switch may still be settling. Do not select a project tab for
+            // an active server different from the one selected in Settings.
+            if opened.active_server != opened.selected_server
+                || opened.live_base.as_deref().is_none_or(str::is_empty)
+                || opened.project_id.as_deref().is_none_or(str::is_empty) { return None; }
+            let tab = pages::project::Tab::ALL.into_iter().find(|tab| tab.id() == id)?;
+            Some(Page::Project(dir.clone(), tab))
+        }
+        _ => {
+            // Project tab IDs are not root tabs; Page::parse deliberately maps them
+            // to Projects because it cannot reconstruct a project's directory.
+            if pages::project::Tab::ALL.iter().any(|tab| tab.id() == id) { return None; }
+            Some(Page::parse(id))
+        }
+    }
+}
+
+`
+
+// Android's narrow settings dropdown must mirror the wide project navigation. Keep
+// root settings groups, labels, icons and Page::parse behavior on their normal path.
+export function narrowProjectSettings(source: string) {
+  let src = source.replaceAll("\r\n", "\n")
+  const once = (before: string, after: string) => {
+    if (src.split(before).length !== 2) throw Error("Review narrow project settings adapter: " + before.slice(0, 100))
+    src = src.replace(before, () => after)
+  }
+  once("Page::Notifications, Page::Shortcuts]", "Page::Notifications]")
+  const build = "fn build_narrow_menu(s: &dyn SettingsHost) -> Menu {"
+  once(build, narrowScope + "fn build_narrow_menu(s: &dyn SettingsHost, opened: &NarrowMenuScope) -> Menu {")
+  once(
+    "    let groups = groups_with(s, frame.plugin_pages(s));\n    let selected = s.settings_pages().page.id().to_owned();",
+    "    let groups = narrow_menu_pages(&opened.page, || groups_with(s, frame.plugin_pages(s)));\n    let selected = opened.page.id().to_owned();",
+  )
+  once(
+    "fn pick_narrow_page(host: &mut dyn SettingsHost, picked: Option<&str>, tx: &mut Tx) {\n    if let Some(id) = picked {\n        pages::open_page(host, Page::parse(id), tx);\n    }\n}",
+    "fn pick_narrow_page(host: &mut dyn SettingsHost, opened: &NarrowMenuScope, picked: Option<&str>, tx: &mut Tx) {\n    let current = narrow_menu_scope(host);\n    if let Some(page) = narrow_page_pick(opened, &current, picked, host.settings_open() || host.is_settings_window()) {\n        pages::open_page(host, page, tx);\n    }\n}",
+  )
+  once(
+    "            let menu = build_narrow_menu(s);\n            popup::open(s, menu, \"settings-mobile-menu\", tx, |s: &mut H, picked, tx| pick_narrow_page(s, picked, tx));",
+    "            let opened = narrow_menu_scope(s);\n            let menu = build_narrow_menu(s, &opened);\n            popup::open(s, menu, \"settings-mobile-menu\", tx, move |s: &mut H, picked, tx| pick_narrow_page(s, &opened, picked, tx));",
+  )
+  return src
+}
+
 export function phoneLayout(adapt: Adapt) {
   // Fail the update if one part of a multi-line change no longer applies to the pinned Desktop.
   function patch(path: string, edits: [string | RegExp, string][]) {
@@ -1289,7 +1369,7 @@ $&`,
       'if cfg!(target_os = "android") { return rune::el().size(0.0, 0.0); }\n    $&',
     ],
   ])
-  patch("features/settings/src/shell.rs", [["Page::Notifications, Page::Shortcuts]", "Page::Notifications]"]])
+  adapt("features/settings/src/shell.rs", narrowProjectSettings)
   patch("features/settings/src/pages/route.rs", [
     ['"shortcuts" | "keybinds" => Page::Shortcuts,', '"shortcuts" | "keybinds" => Page::General,'],
   ])
