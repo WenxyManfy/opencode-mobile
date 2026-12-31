@@ -3,6 +3,8 @@ import { join } from "node:path"
 import { root } from "./native"
 import { previewMenuEdits } from "./web-preview"
 import { publicReaderMenuEdits } from "./public-reader"
+import { contextRawLayout } from "./context-raw-layout"
+import { chatFindApp, chatFindHost, chatFindMenu } from "./chat-find"
 
 // Only the disposable Android copy changes. Keep the same Desktop views, actions and translations.
 type Adapt = (path: string, change: (src: string) => string) => void
@@ -89,14 +91,14 @@ export function narrowProjectSettings(source: string) {
 
 export function phoneLayout(adapt: Adapt) {
   // Fail the update if one part of a multi-line change no longer applies to the pinned Desktop.
-  function patch(path: string, edits: [string | RegExp, string][]) {
+  function patch(path: string, edits: [string | RegExp, string][], finish?: (src: string) => string) {
     adapt(path, (src) => {
       for (const [before, after] of edits) {
         const next = src.replace(before, after)
         if (next === src) throw Error(`Review phone layout: ${path} (${before})`)
         src = next
       }
-      return src
+      return finish ? finish(src) : src
     })
   }
 
@@ -587,6 +589,7 @@ $&`,
   for (const plugin of ["file", "terminal", "context"]) {
     patch(`plugins/${plugin}/init.js`, [[/(mobile: \{ title: [^\n]*?, kind: )"menu"/, '$1"tab"']])
   }
+  contextRawLayout(adapt)
   // The embedded server and client ship together. A slow first context read is not
   // evidence of an outdated server. Retry a failed transport once, within the same
   // in-flight job, and use the plugin's translated error on failure.
@@ -1085,7 +1088,7 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
     [".fill(if p.dark { p.layer1 } else { p.bg_base })\n        .elevate(p.raised)", ".fill(p.layer1)"],
     ...previewMenuEdits,
     ...publicReaderMenuEdits,
-  ])
+  ], chatFindMenu)
   patch("features/narrow/src/lib.rs", [
     ["    pub(crate) pull: sheet::Pull,\n", ""],
     [/    if !open \{\s*narrow\.pull\.clear\([^)]+\);\s*}\n/g, ""],
@@ -1099,7 +1102,7 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
   // route in the memo key too, so changing routes cannot reuse a draft label.
   patch("features/narrow/src/host.rs", [
     ["fn home_shown(&self) -> bool {", "fn automations_shown(&self) -> bool { false }\n    $&"],
-  ])
+  ], chatFindHost)
   patch("apps/desktop/src/shell/narrow.rs", [
     [
       "fn home_shown(&self) -> bool {",
@@ -1120,7 +1123,7 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
             }
             if self.narrow_view() != CONVERSATION`,
     ],
-  ])
+  ], chatFindApp)
   patch("features/narrow/src/tabs.rs", [
     [
       'None if s.home_shown() => t!("home.title").to_owned(),',

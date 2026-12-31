@@ -39,6 +39,8 @@ const archives = new Map([
   ["0.5.4", "51515612aec21d05b5c2c476d781efdaeec41f185f52546bc80b8d68f924fde4"],
   // Verified local APK19, not a public release.
   ["0.5.5", "51d8f5082fa1f0f22cbe492b4691d4aba7f838a5b083163050b0ea23a3b561cb"],
+  // Verified exact APK20, also published as the 0.5.6 preview.
+  ["0.5.6", "68db2149fe00e3efc304e00c56e8faf115f602ab5429353f88eeb6375fcfe106"],
 ])
 const digest = archives.get(from)
 assert.ok(digest, `Expected ${Array.from(archives.keys()).join(", ")}`)
@@ -134,6 +136,7 @@ async function recentHistory(key: Uint8Array) {
     ["0.5.3", "b1d6255e9ce41cbef93e8a39cfbf7bfcb16a5240f7a5410d703f12955c7cc835"],
     ["0.5.4", "b1d6255e9ce41cbef93e8a39cfbf7bfcb16a5240f7a5410d703f12955c7cc835"],
     ["0.5.5", "6062fc463449a0770755a33470ce7dddffd755ee75e0ff6ee6fdca16632e5f85"],
+    ["0.5.6", "7edf7e17216615316db2a7a99bffdee1dbde5a7b48fa95364519e64a84fc861a"],
   ])
   assert.equal(await sha(bundle), serviceDigests.get(from))
   const api = await launch(home, 0, true, key, bundle)

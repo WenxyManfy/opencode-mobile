@@ -52,10 +52,16 @@ internal object TaskMonitor {
         data = Uri.parse(ROUTE + id)
     }
 
+    private fun tapId(intent: Intent?): String? {
+        if (intent?.action != Intent.ACTION_VIEW || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+        val url = intent.dataString ?: return null
+        return if (url.startsWith(ROUTE)) url.substring(ROUTE.length).takeIf { session.matches(it) } else null
+    }
+
+    fun isFreshTap(intent: Intent?) = tapId(intent) != null
+
     fun rememberTap(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_VIEW || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
-        val url = intent.dataString ?: return
-        if (url.startsWith(ROUTE)) pendingTap = url.substring(ROUTE.length).takeIf { session.matches(it) }
+        tapId(intent)?.let { pendingTap = it }
     }
 
     fun takeTarget(ctx: Context): Intent? {
@@ -78,6 +84,13 @@ internal object TaskMonitor {
         retry?.let { handler.removeCallbacks(it) }
         retry = null
         refresh(ctx)
+    }
+
+    // EOF can precede waitFor. Only the exact dead child may offer recovery;
+    // a replaced child or a paused Activity must never be relaunched.
+    fun isVisible(activity: DesktopActivity) = activity === visible
+    fun childExited(proc: Process) {
+        if ((owner == null || owner === proc) && Core.exitedChild() === proc) visible?.serviceStopped(proc)
     }
 
     fun resume(activity: DesktopActivity) {

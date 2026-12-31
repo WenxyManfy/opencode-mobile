@@ -24,7 +24,7 @@ function before(source: string, a: string, b: string) {
 
 test("project skill preview uses only the Android Settings paths, never the active skill catalog", () => {
   const files = sources()
-  expect([...files.keys()]).toEqual([manifestPath, pagePath, jobsPath])
+  expect([...files.keys()]).toEqual([manifestPath, pagePath, jobsPath, "features/settings/src/host.rs", "apps/desktop/src/dialogs/settings/mod.rs"])
   expect([...sources(true)]).toEqual([...files])
   const page = files.get(pagePath)!
   const jobs = files.get(jobsPath)!

@@ -18,6 +18,55 @@ pub(crate) mod export;
 static NOTICES: Mutex<Option<(i32, BTreeSet<String>)>> = Mutex::new(None);
 static NOTICE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+// Only publish whether the visibly selected server is our embedded handle.
+// Kotlin never receives URLs, credentials, draft text, server ids or session ids.
+static RECOVERY_LOCAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RECOVERY_REQUEST: AtomicU64 = AtomicU64::new(0);
+static RECOVERY_APPROVED: AtomicU64 = AtomicU64::new(0);
+static RECOVERY_DISPATCH: Mutex<Option<Box<dyn Fn(u64) + Send>>> = Mutex::new(None);
+
+fn recovery_local(s: &App) -> bool {
+    s.kernel.slots.get(&crate::restore::RESTORE).hydrated() && s.live()
+        && s.live_server_ref().is_some_and(|server| server.android_embedded())
+}
+fn publish_recovery_scope(s: &App) {
+    let local = recovery_local(s);
+    RECOVERY_LOCAL.store(local, Ordering::Release);
+    if !local { RECOVERY_APPROVED.store(0, Ordering::Release); }
+}
+fn install_recovery_scope(s: &App) {
+    let deliver = s.deliverer();
+    if let Ok(mut dispatch) = RECOVERY_DISPATCH.lock() {
+        *dispatch = Some(Box::new(move |request| {
+            deliver(Box::new(move |s: &mut App, _| {
+                if RECOVERY_REQUEST.load(Ordering::Acquire) != request { return; }
+                publish_recovery_scope(s);
+                if RECOVERY_LOCAL.load(Ordering::Acquire) {
+                    RECOVERY_APPROVED.store(request, Ordering::Release);
+                }
+            }));
+        }));
+    }
+}
+
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_ocmobile_app_preview_DesktopActivity_localRecoveryScope(
+    _env: *mut JNIEnv, _activity: jobject, request: i64,
+) -> i32 {
+    if !RECOVERY_LOCAL.load(Ordering::Acquire) || request < 0 { return -1; }
+    if request == 0 { return 1; } // visibility hint only; never authorizes recovery.
+    let request = request as u64;
+    let previous = RECOVERY_REQUEST.fetch_max(request, Ordering::AcqRel);
+    if previous > request { return -1; }
+    if previous < request {
+        let Ok(dispatch) = RECOVERY_DISPATCH.lock() else { return -1 };
+        let Some(dispatch) = dispatch.as_ref() else { return -1 };
+        dispatch(request);
+    }
+    i32::from(RECOVERY_APPROVED.load(Ordering::Acquire) == request)
+}
+
 fn sync_notices(s: &App, force: bool) {
     use opencode_feature_session_menu::preferences;
     let p = s.settings.notify;
@@ -237,7 +286,9 @@ fn poll_share(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
 
 fn poll_android(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
     let changed = crate::poll(s, now, tx);
-    poll_share(s, now, tx) || changed
+    let shared = poll_share(s, now, tx);
+    publish_recovery_scope(s);
+    shared || changed
 }
 
 fn start() {
@@ -269,6 +320,7 @@ fn start() {
         handle.update_if(move |s, tx| {
             s.hydrate_deferred_launch();
             sync_notices(s, true);
+            install_recovery_scope(s);
             storage::presented();
             s.launch.inbox_wake = Some(wake);
             s.workspace_panes.browser.host.set_message_waker(browser);
@@ -297,12 +349,16 @@ fn start() {
     })
     .on_frame_observation_when(observations.gate(), move |ev| observations.observe(ev))
     .on_frame_drawn(|rt| {
+        publish_recovery_scope(&rt.state);
         sync_notices(&rt.state, false);
         appearance::confirm_renderer_frame(rt.state.active_renderer(), rt.render_tier());
         crate::shell::perf::on_frame_drawn(rt);
         crate::view::pose::on_frame_drawn(&rt.state);
     })
     .on_close(|s, _| {
+        RECOVERY_LOCAL.store(false, Ordering::Release);
+        RECOVERY_APPROVED.store(0, Ordering::Release);
+        if let Ok(mut dispatch) = RECOVERY_DISPATCH.lock() { *dispatch = None; }
         plugin_host::on_app_before_quit(Some(s));
         s.workspace_panes.browser.host.shutdown_sidecar();
         plugin_host::native::browser::history::flush_on_quit(s);

@@ -31,8 +31,8 @@ ${fragment(service, "    fun receive(", "    private fun notification(")}
     private fun alert(ctx: Context, id: String, signal: String) {}
 }
 ${fragment(service, "class AgentService : Service()")}
-${fragment(launcher, "private object ShareDraft", "class ActivityFactory")}
-${fragment(launcher, "class RestartActivity : Activity()", "class DesktopActivity")}
+${fragment(launcher, "private class ServiceWindow", "// Wait for the real OpenCode service")}
+${fragment(launcher, "private object ShareDraft", "class DesktopActivity")}
 
 class Process
 class IBinder
@@ -109,23 +109,98 @@ class Intent(ctx: Context, val destination: Class<*>) {
     fun addFlags(value: Int) = apply { flags = flags or value }
     fun putExtra(name: String, value: Any?) = apply { extras[name] = value }
     fun getCharSequenceExtra(name: String): CharSequence? = extras[name] as? CharSequence
+    fun getStringExtra(name: String): String? = extras[name] as? String
 }
-class DesktopActivity : Activity()
+// Exercise the real stopped-child UI control and resume/pause, not a second model of it.
+open class AppComponentFactory {
+    open fun instantiateActivity(cl: ClassLoader, className: String, intent: Intent?): Activity =
+        DesktopActivity().apply { this.intent = intent }
+}
+open class RuneActivity : Activity() {
+    var handledShares = 0
+    var handledViews = 0
+    var handledNotifications = 0
+    var lastNotice: Intent? = null
+    var lastShare: Intent? = null
+    open fun dispatchNotificationIntent(intent: Intent?): Boolean {
+        if (intent?.getStringExtra("dev.rune.notify.NOTIFICATION_PAYLOAD") == null ||
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return false
+        handledNotifications++
+        lastNotice = intent
+        return true
+    }
+    open fun dispatchShareIntent(intent: Intent?): Boolean {
+        if (intent?.action != Intent.ACTION_SEND) return false
+        handledShares++
+        lastShare = intent
+        return true
+    }
+    override fun onNewIntent(intent: Intent) {
+        setIntent(intent)
+        if (intent.action == Intent.ACTION_VIEW) handledViews++
+        dispatchShareIntent(intent)
+        dispatchNotificationIntent(intent)
+    }
+}
+class DesktopActivity : RuneActivity() {
+${fragment(fragment(launcher, "class DesktopActivity"), "    private var resumed = false", "    override fun createSplashView")
+    .replace("private external fun localRecoveryScope(request: Long): Int",
+             "private fun localRecoveryScope(request: Long): Int = Scope.check(request)")}
+${fragment(fragment(launcher, "class DesktopActivity"), "    override fun onResume()").replace(/\}\s*$/, "")}
+}
+object Scope {
+    var local = true
+    var fresh = true
+    var dispatched = 0
+    fun check(request: Long): Int {
+        if (!local) return -1
+        if (request == 0L) return 1
+        dispatched++
+        return if (fresh) 1 else 0
+    }
+}
 class Bundle
 object Window { const val FEATURE_NO_TITLE = 1 }
 object LaunchWordmark { fun begin(ctx: Context) {} }
 object Log { fun e(tag: String, text: String) {}; fun w(tag: String, text: String) {} }
 fun thread(name: String, block: () -> Unit) = block()
 object Core {
+    private val window = ServiceWindow()
     var ready = false
-    fun running() = ready
-    fun start(ctx: Context) = check(ready)
+    fun running() = ready && !window.starting
+    var diedAfterStart = false
+    var dead: Process? = null
+    var allowColdStart = false
+    var startCalls = 0
+    fun exitedChild() = if (window.starting) null else dead
+    fun desktopOwner() = window.desktop
+    fun hasRetainedDesktop() = window.retained
+    fun bindDesktop(activity: DesktopActivity) = window.bind(activity) { ready }
+    fun releaseDesktop(activity: DesktopActivity, keepHost: Boolean) = window.release(activity, keepHost)
+    fun start(ctx: Context) {
+        if (!window.beginStart { ready && !diedAfterStart }) return
+        try {
+            startCalls++
+            check(ready || allowColdStart)
+            ready = !diedAfterStart
+            if (ready) dead = null
+        } finally { window.endStart() }
+    }
 }
 open class Activity : Context() {
-    var intent: Intent? = Intent(this, Activity::class.java).apply { action = Intent.ACTION_MAIN }
+    @JvmField var intent: Intent? = Intent(this, Activity::class.java).apply { action = Intent.ACTION_MAIN }
     var isFinishing = false
-    val isDestroyed = false
+    var isDestroyed = false
+    var isChangingConfigurations = false
     var opened: Intent? = null
+    var starts = 0
+    var button: android.widget.Button? = null
+    fun setIntent(value: Intent) { intent = value }
+    open fun onPause() {}
+    open fun onResume() {}
+    open fun onDestroy() { isDestroyed = true }
+    open fun onNewIntent(intent: Intent) { setIntent(intent) }
+    fun addContentView(b: android.widget.Button, params: Any) { button = b; b.parent = android.view.ViewGroup { button = null } }
     val window get() = this
     open fun onCreate(savedInstanceState: Bundle?) {}
     fun requestWindowFeature(id: Int) {}
@@ -136,28 +211,42 @@ open class Activity : Context() {
     fun remove(key: String) = this
     fun apply() {}
     fun runOnUiThread(block: () -> Unit) = block()
-    fun startActivity(intent: Intent) { opened = intent }
+    fun startActivity(intent: Intent) { opened = intent; starts++ }
     fun finish() { isFinishing = true }
 }
-object AlertDialog {
-    lateinit var retry: () -> Unit
-    lateinit var close: () -> Unit
-    lateinit var cancel: () -> Unit
-    class Builder(ctx: Context) {
-        fun setTitle(title: String) = this
-        fun setMessage(message: String) = this
-        fun setPositiveButton(label: String, fn: (Any, Int) -> Unit) = apply { retry = { fn(this, 1) } }
-        fun setNegativeButton(label: String, fn: (Any, Int) -> Unit) = apply { close = { fn(this, 0) } }
-        fun setOnCancelListener(fn: (Any) -> Unit) = apply { cancel = { fn(this) } }
-        fun show() {}
+class AlertDialog {
+    companion object {
+        lateinit var retry: () -> Unit
+        lateinit var close: () -> Unit
+        lateinit var cancel: () -> Unit
+        var message = ""
     }
+    private var dismissed: ((Any) -> Unit)? = null
+    fun setOnDismissListener(fn: (Any) -> Unit) { dismissed = fn }
+    fun show() {}
+    fun dismiss() { dismissed?.invoke(this) }
+    class Builder(ctx: Context) {
+        private val dialog = AlertDialog()
+        fun setTitle(title: String) = this
+        fun setMessage(text: String) = apply { message = text }
+        fun setPositiveButton(label: String, fn: (Any, Int) -> Unit) = apply { retry = { fn(dialog, 1); dialog.dismiss() } }
+        fun setNegativeButton(label: String, fn: (Any, Int) -> Unit) = apply { close = { fn(dialog, 0); dialog.dismiss() } }
+        fun setOnCancelListener(fn: (Any) -> Unit) = apply { cancel = { fn(dialog); dialog.dismiss() } }
+        fun create() = dialog
+        fun show() = dialog.apply { show() }
+    }
+}
+
+fun MainActivity.show(savedInstanceState: Bundle? = null) {
+    onCreate(savedInstanceState)
+    onResume()
 }
 
 fun launch(action: String) {
     val first = MainActivity()
     val route = "ocmobile://session/ses_old"
     TaskMonitor.rememberTap(Intent(first, DesktopActivity::class.java).apply { this.action = Intent.ACTION_VIEW; data = route })
-    first.onCreate(null)
+    first.show(null)
     Core.ready = true
     when (action) {
         "close" -> AlertDialog.close()
@@ -166,7 +255,7 @@ fun launch(action: String) {
     }
     check(first.isFinishing)
     val next = MainActivity()
-    next.onCreate(null)
+    next.show(null)
     check(checkNotNull(next.opened).data == null) { "A normal launch reused the previous chat after " + action }
 }
 
@@ -217,18 +306,18 @@ fun testShare(scenario: String) {
                 data = OLD_ROUTE
             })
             first.intent = shareIntent(first)
-            first.onCreate(null)
+            first.show(null)
             expectCleanShare(first.opened, DesktopActivity::class.java, SHARE_TEXT, animated = true)
             check(first.isFinishing)
             val next = MainActivity()
-            next.onCreate(null)
+            next.show(null)
             expectOrdinary(next.opened, DesktopActivity::class.java)
         }
         "share-boundaries" -> {
             fun accepted(text: String) {
                 val activity = MainActivity()
                 activity.intent = shareIntent(activity, text)
-                activity.onCreate(null)
+                activity.show(null)
                 expectCleanShare(activity.opened, DesktopActivity::class.java, text, animated = true)
                 check(activity.isFinishing)
             }
@@ -236,7 +325,7 @@ fun testShare(scenario: String) {
                 val activity = MainActivity()
                 val before = android.widget.Toast.shown
                 activity.intent = make(activity)
-                activity.onCreate(null)
+                activity.show(null)
                 expectOrdinary(activity.opened, DesktopActivity::class.java)
                 check(android.widget.Toast.shown == before + 1)
             }
@@ -254,14 +343,14 @@ fun testShare(scenario: String) {
             rejected { shareIntent(it).apply { putExtra(Intent.EXTRA_TEXT, 42) } }
             val multiple = MainActivity()
             multiple.intent = shareIntent(multiple).apply { action = Intent.ACTION_SEND_MULTIPLE }
-            multiple.onCreate(null)
+            multiple.show(null)
             expectOrdinary(multiple.opened, DesktopActivity::class.java)
         }
         "share-retry" -> {
             Core.ready = false
             val first = MainActivity()
             first.intent = shareIntent(first)
-            first.onCreate(null)
+            first.show(null)
             check(first.opened == null && !first.isFinishing)
             // Startup retry uses the previously sanitized launch, not mutable new input.
             first.intent = shareIntent(first, "later text")
@@ -270,7 +359,7 @@ fun testShare(scenario: String) {
             expectCleanShare(first.opened, DesktopActivity::class.java, SHARE_TEXT, animated = true)
             check(first.isFinishing)
             val next = MainActivity()
-            next.onCreate(null)
+            next.show(null)
             expectOrdinary(next.opened, DesktopActivity::class.java)
         }
         "share-abandon" -> {
@@ -278,12 +367,12 @@ fun testShare(scenario: String) {
                 Core.ready = false
                 val first = MainActivity()
                 first.intent = shareIntent(first)
-                first.onCreate(null)
+                first.show(null)
                 if (action == "close") AlertDialog.close() else AlertDialog.cancel()
                 check(first.opened == null && first.isFinishing)
                 Core.ready = true
                 val next = MainActivity()
-                next.onCreate(null)
+                next.show(null)
                 expectOrdinary(next.opened, DesktopActivity::class.java)
             }
         }
@@ -295,14 +384,14 @@ fun testShare(scenario: String) {
                 data = OLD_ROUTE
             })
             restored.intent = shareIntent(restored)
-            restored.onCreate(Bundle())
+            restored.show(Bundle())
             val notification = checkNotNull(restored.opened)
             check(notification.destination == DesktopActivity::class.java)
             check(notification.action == Intent.ACTION_VIEW && notification.data == OLD_ROUTE)
             check(notification.extras.isEmpty() && notification.clipData == null)
             val recents = MainActivity()
             recents.intent = shareIntent(recents).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
-            recents.onCreate(null)
+            recents.show(null)
             expectOrdinary(recents.opened, DesktopActivity::class.java)
             check(android.widget.Toast.shown == before)
         }
@@ -313,7 +402,7 @@ fun testShare(scenario: String) {
             expectCleanShare(restart.opened, MainActivity::class.java, SHARE_TEXT)
             val launcher = MainActivity()
             launcher.intent = restart.opened
-            launcher.onCreate(null)
+            launcher.show(null)
             expectCleanShare(launcher.opened, DesktopActivity::class.java, SHARE_TEXT, animated = true)
             val restored = RestartActivity()
             restored.intent = shareIntent(restored)
@@ -328,7 +417,7 @@ fun testShare(scenario: String) {
             expectOrdinary(tap.opened, MainActivity::class.java, animated = false)
             val notificationLauncher = MainActivity()
             notificationLauncher.intent = tap.opened
-            notificationLauncher.onCreate(null)
+            notificationLauncher.show(null)
             check(notificationLauncher.opened?.data == OLD_ROUTE)
         }
         "public-view-isolation" -> {
@@ -338,15 +427,230 @@ fun testShare(scenario: String) {
                 data = OLD_ROUTE
                 putExtra(Intent.EXTRA_TEXT, SHARE_TEXT)
             }
-            activity.onCreate(null)
+            activity.show(null)
             expectOrdinary(activity.opened, DesktopActivity::class.java)
         }
         else -> error(scenario)
     }
 }
 
+fun recovery(scenario: String) {
+    val old = Process()
+    val desk = DesktopActivity()
+    val route = "ocmobile://session/ses_old"
+    desk.intent = Intent(desk, DesktopActivity::class.java).apply { action = Intent.ACTION_VIEW; data = route }
+    Core.ready = true
+    if (scenario != "late-ready") check(Core.bindDesktop(desk))
+    TaskMonitor.attach(desk, old)
+    desk.onResume()
+    if (scenario == "late-ready") {
+        Core.diedAfterStart = true
+        val main = MainActivity()
+        main.show(null)
+        check(main.opened == null && !main.isFinishing)
+        Core.dead = old
+        val replacement = RestartActivity()
+        replacement.onCreate(null)
+        check(replacement.opened == null && !replacement.isFinishing)
+        AlertDialog.close()
+        check(replacement.opened == null && replacement.isFinishing)
+        val again = RestartActivity()
+        again.onCreate(null)
+        AlertDialog.retry()
+        expectOrdinary(again.opened, MainActivity::class.java, animated = false)
+        AlertDialog.retry()
+        check(again.starts == 1)
+        return
+    }
+    if (scenario == "background") desk.onPause()
+    Scope.local = scenario != "remote"
+    Core.dead = old
+    Core.ready = false
+    val newer = Process()
+    if (scenario == "stale") {
+        Core.dead = newer
+        TaskMonitor.attach(desk, newer)
+    }
+    TaskMonitor.detach(desk, old)
+    TaskMonitor.childExited(old)
+    if (scenario == "stale") { check(desk.button == null && desk.starts == 0); return }
+    if (scenario == "background") {
+        check(desk.button == null && SystemClock.queue.isEmpty() && desk.starts == 0)
+        desk.onResume()
+    }
+    if (scenario == "remote") {
+        check(desk.button == null && desk.starts == 0)
+        Scope.local = true
+        SystemClock.advance(1000)
+    }
+    val button = checkNotNull(desk.button)
+    TaskMonitor.childExited(old)
+    check(desk.button === button && desk.starts == 0)
+    button.click()
+    check(AlertDialog.message.contains("Unsaved text"))
+    if (scenario == "cancel") {
+        AlertDialog.close()
+        check(desk.starts == 0 && !desk.isFinishing && desk.button === button)
+        return
+    }
+    if (scenario == "pause") { desk.onPause(); AlertDialog.retry(); check(desk.starts == 0 && desk.button == null); return }
+    if (scenario == "replacement") { Core.dead = newer; AlertDialog.retry(); check(desk.starts == 0); return }
+    if (scenario == "switch") { Scope.local = false; AlertDialog.retry(); check(desk.starts == 0); return }
+    if (scenario == "timeout" || scenario == "late-switch") {
+        Scope.fresh = false
+        AlertDialog.retry()
+        check(desk.starts == 0)
+        if (scenario == "late-switch") Scope.local = false
+        repeat(18) { SystemClock.advance(100) }
+        check(desk.starts == 0)
+        return
+    }
+    AlertDialog.retry()
+    expectOrdinary(desk.opened, MainActivity::class.java, animated = false)
+    check(desk.starts == 1 && desk.isFinishing && Scope.dispatched == 1)
+    AlertDialog.retry()
+    TaskMonitor.childExited(old)
+    check(desk.starts == 1 && desk.button == null)
+}
+fun windowScenario(scenario: String) {
+    val old = Process()
+    val desk = DesktopActivity()
+    Core.ready = true
+    check(Core.bindDesktop(desk))
+    TaskMonitor.attach(desk, old)
+    desk.onResume()
+    val tap = Intent(desk, DesktopActivity::class.java).apply {
+        action = Intent.ACTION_VIEW
+        data = OLD_ROUTE
+    }
+    val runeNotice = Intent(desk, DesktopActivity::class.java).apply {
+        action = "dev.rune.notify.ACTION_CLICK"
+        // Opaque fixture, never decode or route external data on Android's side.
+        putExtra("dev.rune.notify.NOTIFICATION_PAYLOAD", "rn1:remote-fixture")
+        putExtra("dev.rune.notify.NOTIFICATION_ID", "notice-remote")
+        putExtra("dev.rune.notify.NOTIFICATION_ACTION", "permission-deny")
+        putExtra("dev.rune.notify.NOTIFICATION_NONCE", "42")
+    }
+    if (scenario == "live-intents") {
+        desk.onNewIntent(runeNotice)
+        check(desk.handledNotifications == 1 && desk.lastNotice === runeNotice)
+        check(runeNotice.getStringExtra("dev.rune.notify.NOTIFICATION_NONCE") == "42")
+        desk.onNewIntent(shareIntent(desk))
+        check(desk.handledShares == 1)
+        expectCleanShare(desk.lastShare, DesktopActivity::class.java, SHARE_TEXT)
+        expectOrdinary(desk.intent, DesktopActivity::class.java, animated = false)
+        desk.onNewIntent(tap)
+        check(desk.handledViews == 1)
+        expectOrdinary(desk.intent, DesktopActivity::class.java, animated = false)
+        return
+    }
+    Core.dead = old
+    Core.ready = false
+    TaskMonitor.detach(desk, old)
+    TaskMonitor.childExited(old)
+    val toast = android.widget.Toast.shown
+    if (scenario == "share-dead" || scenario == "remote-launch") {
+        Scope.local = scenario != "remote-launch"
+        val launch = MainActivity()
+        launch.intent = shareIntent(launch)
+        launch.show()
+        expectCleanShare(launch.opened, DesktopActivity::class.java, SHARE_TEXT, animated = true)
+        check(Core.startCalls == 0)
+        desk.onNewIntent(checkNotNull(launch.opened))
+        check(desk.handledShares == 0 && desk.handledViews == 0 && !desk.isFinishing)
+        check(android.widget.Toast.shown == toast + 1)
+        check(android.widget.Toast.last.contains("Text was not received"))
+        expectOrdinary(desk.intent, DesktopActivity::class.java, animated = false)
+        val ordinary = MainActivity()
+        ordinary.show()
+        expectOrdinary(ordinary.opened, DesktopActivity::class.java)
+        check(Core.startCalls == 0)
+        desk.onNewIntent(checkNotNull(ordinary.opened))
+        check(android.widget.Toast.shown == toast + 1)
+        return
+    }
+    if (scenario == "native-notification-dead") {
+        Scope.local = false // A remote chat is visible while embedded child is dead.
+        desk.onNewIntent(runeNotice)
+        check(desk.handledNotifications == 0 && desk.handledViews == 0 && desk.handledShares == 0)
+        check(android.widget.Toast.shown == toast + 1)
+        check(android.widget.Toast.last.contains("Notification was not handled"))
+        expectOrdinary(desk.intent, DesktopActivity::class.java, animated = false)
+        check(!desk.isFinishing && Core.startCalls == 0)
+        check(!desk.dispatchNotificationIntent(runeNotice))
+        check(android.widget.Toast.shown == toast + 2 && desk.handledNotifications == 0)
+        desk.onNewIntent(runeNotice.addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY))
+        check(!desk.dispatchNotificationIntent(runeNotice))
+        check(android.widget.Toast.shown == toast + 2 && desk.handledNotifications == 0)
+        val publicFallback = MainActivity()
+        publicFallback.intent = Intent(publicFallback, MainActivity::class.java).apply {
+            putExtra("dev.rune.notify.NOTIFICATION_ID", "fresh-fallback")
+        }
+        publicFallback.show()
+        expectOrdinary(publicFallback.opened, DesktopActivity::class.java)
+        check(android.widget.Toast.shown == toast + 3 && Core.startCalls == 0)
+        return
+    }
+    if (scenario == "tap-dead") {
+        desk.onNewIntent(tap)
+        check(desk.handledViews == 0 && desk.handledShares == 0)
+        check(android.widget.Toast.shown == toast + 1)
+        check(android.widget.Toast.last.contains("Chat was not opened"))
+        expectOrdinary(desk.intent, DesktopActivity::class.java, animated = false)
+        desk.onNewIntent(tap.addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY))
+        check(android.widget.Toast.shown == toast + 1)
+        check(TaskMonitor.takeTarget(desk) == null)
+        check(!desk.dispatchShareIntent(shareIntent(desk)))
+        check(android.widget.Toast.shown == toast + 2 && desk.handledShares == 0)
+        return
+    }
+    Core.allowColdStart = true
+    check(runCatching { Core.start(desk) }.isFailure && Core.startCalls == 0)
+    if (scenario == "retained") {
+        desk.isChangingConfigurations = true
+        desk.onPause()
+        desk.onDestroy()
+        check(Core.hasRetainedDesktop() && Core.desktopOwner() == null)
+        check(runCatching { Core.start(desk) }.isFailure)
+        val main = MainActivity()
+        main.show()
+        expectOrdinary(main.opened, DesktopActivity::class.java)
+        check(Core.startCalls == 0)
+        val rebound = ActivityFactory().instantiateActivity(
+            DesktopActivity::class.java.classLoader, DesktopActivity::class.java.name, main.opened) as DesktopActivity
+        check(Core.desktopOwner() === rebound && !Core.hasRetainedDesktop())
+        return
+    }
+    checkNotNull(desk.button).click()
+    AlertDialog.retry()
+    check(desk.isFinishing && Core.desktopOwner() === desk)
+    val main = MainActivity()
+    main.intent = desk.opened
+    main.show()
+    check(main.opened == null && Core.startCalls == 0)
+    SystemClock.advance(400)
+    check(main.opened == null && Core.startCalls == 0)
+    desk.onPause()
+    if (scenario == "wait-background") main.onPause()
+    desk.onDestroy()
+    check(Core.desktopOwner() == null)
+    SystemClock.advance(400)
+    if (scenario == "wait-background") {
+        check(Core.startCalls == 0 && main.opened == null)
+        main.onResume()
+    }
+    expectOrdinary(main.opened, DesktopActivity::class.java)
+    check(Core.startCalls == 1)
+    val fresh = ActivityFactory().instantiateActivity(
+        DesktopActivity::class.java.classLoader, DesktopActivity::class.java.name, main.opened)
+    check(fresh is DesktopActivity && Core.desktopOwner() === fresh)
+    desk.onDestroy() // A duplicate old destroy cannot clear the new owner.
+    check(Core.desktopOwner() === fresh)
+}
 fun main(args: Array<String>) {
     val scenario = args.single()
+    if (scenario.startsWith("window-")) return windowScenario(scenario.removePrefix("window-"))
+    if (scenario.startsWith("recover-")) return recovery(scenario.removePrefix("recover-"))
     if (scenario in listOf("close", "cancel", "retry")) return launch(scenario)
     if (scenario.startsWith("share-") || scenario == "public-view-isolation") return testShare(scenario)
     val proc = Process()
@@ -461,20 +765,53 @@ class Toast private constructor() {
     companion object {
         const val LENGTH_LONG = 1
         var shown = 0
-        fun makeText(context: Context, text: CharSequence, duration: Int) = Toast()
+        var last = ""
+        fun makeText(context: Context, text: CharSequence, duration: Int) = Toast().also { last = text.toString() }
     }
     fun show() { shown++ }
 }
 `)
+  writeFileSync(join(dir, "Ui.kt"), `
+package android.widget
+import Activity
+class Button(ctx: Activity) {
+    var text = ""
+    var parent: Any? = null
+    private var action: (() -> Unit)? = null
+    fun setOnClickListener(fn: () -> Unit) { action = fn }
+    fun click() { action?.invoke() }
+}
+class FrameLayout { class LayoutParams(w: Int, h: Int, gravity: Int) }
+`)
+  writeFileSync(join(dir, "View.kt"), `
+package android.view
+import android.widget.Button
+class ViewGroup(private val detach: () -> Unit) {
+    object LayoutParams { const val WRAP_CONTENT = -2 }
+    fun removeView(button: Button) { button.parent = null; detach() }
+}
+object Gravity { const val BOTTOM = 80; const val CENTER_HORIZONTAL = 1 }
+`)
   run([
     "java", "-cp", join(compiler, "*"), "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
-    "-no-stdlib", "-no-reflect", "-jvm-target", "17", "-classpath", stdlib, "Probe.kt", "Toast.kt", "-d", "probe.jar",
+    "-no-stdlib", "-no-reflect", "-jvm-target", "17", "-classpath", stdlib, "Probe.kt", "Toast.kt", "Ui.kt", "View.kt", "-d", "probe.jar",
   ], dir)
 }, 60000)
 
 afterAll(() => {
   if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
 })
+
+for (const scenario of ["live-intents", "share-dead", "remote-launch", "tap-dead", "native-notification-dead", "retained", "wait-close", "wait-background"]) {
+  test(`Android recovery window ownership: ${scenario}`, () => {
+    expect(run(["java", "-cp", ["probe.jar", stdlib].join(delimiter), "ProbeKt", "window-" + scenario], dir)).toBe("")
+  })
+}
+for (const scenario of ["success", "background", "stale", "remote", "cancel", "pause", "replacement", "switch", "timeout", "late-switch", "late-ready"]) {
+  test(`Android explicit local service recovery: ${scenario}`, () => {
+    expect(run(["java", "-cp", ["probe.jar", stdlib].join(delimiter), "ProbeKt", "recover-" + scenario], dir)).toBe("")
+  })
+}
 
 for (const scenario of ["release", "bounded", "handoff", "concurrent", "report", "parked", "background-report", "close", "cancel", "retry"]) {
   test(`Android task lifecycle: ${scenario}`, () => {
