@@ -31,6 +31,7 @@ type Client = {
   onEvent: (event: object) => void
   onEnd: () => void
 }
+type Attachment = { client: Client; active: boolean; lastControl: number }
 const historyLimit = 256 * 1024
 const liveLimit = 16
 const finishedLimit = 16
@@ -159,8 +160,8 @@ function open(input: Input, id: number, onExit: (id: number) => void) {
       : {}),
     ...input.env,
   }
-  const clients = new Set<Client>()
-  let controller: string | undefined
+  const clients = new Map<string, Attachment>()
+  let controller: Attachment | undefined
   let generation = 0
   const buffer = Buffer.alloc(historyLimit)
   const size = { cols: input.cols, rows: input.rows }
@@ -182,18 +183,136 @@ function open(input: Input, id: number, onExit: (id: number) => void) {
       ...size,
     },
   }
-  function detach(c: Client) {
-    clients.delete(c)
-    if (controller === c.attachmentID) controller = undefined
+  // Match process-daemon's ordered controller lifecycle. Identity is the
+  // live attachment record, not just an ID that a stale detach could reuse.
+  function remove(c: Attachment) {
+    if (clients.get(c.client.attachmentID) !== c) return false
+    clients.delete(c.client.attachmentID)
+    c.active = false
+    return true
   }
-  const emit = (event: object) => {
-    for (const c of clients) {
-      try {
-        c.onEvent(event)
-      } catch {
-        // A disconnected WebSocket must not interrupt delivery to the remaining clients.
-        detach(c)
+  function changeController(next: Attachment | undefined) {
+    if (next === controller) return
+    controller = next
+    if (next) next.lastControl = generation + 1
+    emit({
+      type: "controller_changed",
+      attachmentID: next?.client.attachmentID ?? null,
+      generation: ++generation,
+    })
+  }
+  function promote() {
+    // All remaining live subscriptions are eligible, as in the pinned
+    // process-daemon. Prefer previous controller history, then latest attach
+    // (deterministic Map order for equally eligible observers).
+    let next: Attachment | undefined
+    for (const candidate of clients.values()) {
+      if (candidate.active && (!next || candidate.lastControl >= next.lastControl)) next = candidate
+    }
+    changeController(next)
+  }
+  function detach(c: Attachment) {
+    if (!remove(c) || controller !== c) return
+    if (info.lifecycle.status === "running") promote()
+    else controller = undefined
+  }
+  function end(c: Attachment) {
+    try {
+      c.client.onEnd()
+    } catch {
+      // The connection may already have closed.
+    }
+  }
+
+  // Snapshot recipients when an event is queued, not when it is delivered.
+  // An attachment activated later catches up from the ring; it must not also
+  // receive older broadcasts already queued while it was inactive.
+  type Delivery = { event: object; recipients: Attachment[]; closeAfter?: Attachment }
+  const events: { delivery: Delivery; bytes: number }[] = []
+  // Ordinary output is delivered synchronously. Bound pathological callback
+  // reentry by both event count and queued payload. If exceeded, close the
+  // connections rather than silently dropping live bytes; the ring remains
+  // available for a fresh attachment and replay.
+  const deliveryLimit = 64
+  const deliveryByteLimit = 2 * 1024 * 1024
+  let queuedBytes = 0
+  let dispatching = false
+  let overflow = false
+  function payloadBytes(event: object) {
+    const value = event as { data?: Uint8Array; checkpoint?: Uint8Array }
+    return (value.data?.byteLength ?? 0) + (value.checkpoint?.byteLength ?? 0)
+  }
+  function enqueue(batch: Delivery[]) {
+    if (overflow) return false
+    const entries = batch.map((delivery) => ({ delivery, bytes: payloadBytes(delivery.event) }))
+    const bytes = entries.reduce((sum, item) => sum + item.bytes, 0)
+    if (dispatching && (events.length + entries.length > deliveryLimit || queuedBytes + bytes > deliveryByteLimit)) {
+      overflow = true
+      events.length = 0
+      queuedBytes = 0
+      return false
+    }
+    events.push(...entries)
+    queuedBytes += bytes
+    drain()
+    return true
+  }
+  function emit(event: object) {
+    return enqueue([{ event, recipients: [...clients.values()].filter((c) => c.active) }])
+  }
+  function drain() {
+    if (dispatching) return
+    dispatching = true
+    try {
+      while (!overflow && events.length) {
+        const next = events.shift()!
+        queuedBytes -= next.bytes
+        const failed: Attachment[] = []
+        for (const c of next.delivery.recipients) {
+          if (overflow) break
+          if (!c.active || clients.get(c.client.attachmentID) !== c) continue
+          try {
+            c.client.onEvent(next.delivery.event)
+          } catch {
+            failed.push(c)
+          }
+        }
+        if (overflow) break
+        // Remove the entire failed set before promoting; never promote a
+        // subscriber whose delivery also failed in this batch.
+        let lost = false
+        const removed: Attachment[] = []
+        for (const c of failed) {
+          if (remove(c)) {
+            lost ||= controller === c
+            removed.push(c)
+          }
+        }
+        if (lost) {
+          if (info.lifecycle.status === "running") promote()
+          else controller = undefined
+        }
+        for (const c of removed) end(c)
+        const closing = next.delivery.closeAfter
+        if (closing && remove(closing)) {
+          if (controller === closing) controller = undefined
+          end(closing)
+        }
       }
+      if (overflow) {
+        const closed = [...clients.values()]
+        for (const c of closed) remove(c)
+        if (controller) {
+          controller = undefined
+          generation++
+        }
+        events.length = 0
+        queuedBytes = 0
+        for (const c of closed) end(c)
+      }
+    } finally {
+      dispatching = false
+      overflow = false
     }
   }
   const replay = (start: number) => {
@@ -218,7 +337,8 @@ function open(input: Input, id: number, onExit: (id: number) => void) {
         const offset = (info.output_tail - tail.length) % historyLimit
         tail.copy(buffer, offset)
         if (offset + tail.length > historyLimit) tail.copy(buffer, 0, historyLimit - offset)
-        emit({ type: "output", start, end: info.output_tail, data })
+        if (!emit({ type: "output", start, end: info.output_tail, data }))
+          throw fault("Terminal delivery overflow; reconnect")
       },
     },
   })
@@ -237,25 +357,15 @@ function open(input: Input, id: number, onExit: (id: number) => void) {
     info.lifecycle = { status: "exited", exit_code: code }
     onExit(id)
     emit({ type: "exited", exitCode: code, finalOffset: info.output_tail })
-    for (const c of clients) {
-      try {
-        c.onEnd()
-      } catch {
-        // The connection may already have closed.
-      }
+    // Only active subscriptions received the live exit event. A pending
+    // replay attachment still needs its retained output and exit on activation.
+    for (const c of [...clients.values()]) {
+      if (c.active && remove(c)) end(c)
     }
-    clients.clear()
+    controller = undefined
     if (!proc.terminal?.closed) proc.terminal?.close()
   })
-  function claim(id: string) {
-    if (id === controller) return
-    controller = id
-    emit({
-      type: "controller_changed",
-      attachmentID: id,
-      generation: ++generation,
-    })
-  }
+
   return {
     info,
     stop() {
@@ -283,13 +393,24 @@ function open(input: Input, id: number, onExit: (id: number) => void) {
       }
       if (cmd.op === "rename") info.pty.user_title = cmd.title
       else if (["resize", "control", "input"].includes(cmd.op)) {
-        if (
-          cmd.attachment_id &&
-          !Array.from(clients).some((c) => c.attachmentID === cmd.attachment_id && c.role === "controller")
-        )
-          throw fault("Read-only or detached terminal")
-        if (cmd.attachment_id && cmd.op !== "resize") claim(cmd.attachment_id)
-        if (cmd.attachment_id && cmd.attachment_id !== controller) throw fault("Inactive terminal attachment")
+        if (dispatching) throw fault("Terminal event delivery in progress")
+        if (info.lifecycle.status !== "running") throw fault("Terminal has exited")
+        let owner: Attachment | undefined
+        if (cmd.attachment_id == null) {
+          // Native direct writes/resizes are only allowed with no attached
+          // controller. Control itself always requires an attachment.
+          if (controller || cmd.op === "control") throw fault("Terminal input requires active controller")
+        } else {
+          const attached = clients.get(cmd.attachment_id)
+          if (!attached?.active) throw fault("Read-only or detached terminal")
+          // The protocol treats explicit control/input interaction as a
+          // promotion request. Passive resize cannot acquire control.
+          if (cmd.op !== "resize") changeController(attached)
+          // Delivery may synchronously disconnect the newly promoted client.
+          if (controller !== attached || clients.get(cmd.attachment_id) !== attached || !attached.active)
+            throw fault("Inactive terminal attachment")
+          owner = attached
+        }
         if (cmd.cols !== info.pty.cols || cmd.rows !== info.pty.rows) {
           proc.terminal?.resize(cmd.cols, cmd.rows)
           info.pty.cols = cmd.cols
@@ -302,48 +423,87 @@ function open(input: Input, id: number, onExit: (id: number) => void) {
             checkpoint: replay(info.output_head),
           })
         }
-        if (cmd.op === "input") proc.terminal?.write(Buffer.from(cmd.data_base64, "base64"))
+        if (cmd.op === "input") {
+          // A resize notification can also disconnect/promote the controller.
+          // Never send the pending bytes on behalf of a displaced attachment.
+          if (owner ? controller !== owner || clients.get(owner.client.attachmentID) !== owner || !owner.active : !!controller)
+            throw fault("Inactive terminal attachment")
+          proc.terminal?.write(Buffer.from(cmd.data_base64, "base64"))
+        }
       } else throw fault("Unsupported PTY operation")
       return { type: "ok" }
     },
     subscribe(c: Client) {
-      if (c.role === "controller" && (!controller || c.takeover)) claim(c.attachmentID)
+      if (dispatching) throw fault("Terminal event delivery in progress")
+      // A duplicate live ID cannot authenticate two different connections.
+      // Refuse the collision; a detached ID may reconnect as a new record.
+      if (!c.attachmentID || clients.has(c.attachmentID)) throw fault("Terminal attachment already subscribed")
+      if (c.role === "controller" && controller && !c.takeover)
+        throw fault("Terminal already has a controller")
+      const attached: Attachment = { client: c, active: false, lastControl: 0 }
+      clients.set(c.attachmentID, attached)
+      if (c.role === "controller") changeController(attached)
+      if (clients.get(c.attachmentID) !== attached) throw fault("Terminal attachment closed during promotion")
       const start = Math.min(Math.max(c.cursor, info.output_head), info.output_tail)
-      const end = info.output_tail
+      const endOffset = info.output_tail
+      const attachedGeneration = generation
+      let activating = false
       return {
         terminal: info,
-        role: controller === c.attachmentID ? "controller" : "observer",
-        generation,
+        role: controller === attached ? "controller" : "observer",
+        generation: attachedGeneration,
         replay: {
           requestedOffset: c.cursor,
           availableOffset: info.output_head,
-          endOffset: end,
+          endOffset,
           truncated: c.cursor < info.output_head,
           data: replay(start),
         },
         activate() {
-          // The history may have wrapped since subscribe() returned. Keep the
-          // absolute offsets consistent with the bytes that still fit in the ring.
-          if (info.output_tail > end) {
-            const retained = Math.max(end, info.output_head)
-            c.onEvent({
-              type: "output",
-              start: retained,
-              end: info.output_tail,
-              data: replay(retained),
-            })
+          if (clients.get(c.attachmentID) !== attached || attached.active || activating) return
+          activating = true
+          try {
+            // Atomically queue a single retained ring delta and any final
+            // controller/exit state before delivering callbacks. Mark live
+            // now: reentered output is queued after this catch-up, not lost
+            // between replay and activation. All callbacks share the command
+            // delivery guard, and prior broadcasts do not include this record.
+            const catchup: Delivery[] = []
+            const tail = info.output_tail
+            if (tail > endOffset) {
+              const retained = Math.max(endOffset, info.output_head)
+              catchup.push({
+                event: { type: "output", start: retained, end: tail, data: replay(retained) },
+                recipients: [attached],
+              })
+            }
+            if (info.lifecycle.status === "exited") {
+              catchup.push({
+                event: { type: "exited", exitCode: info.lifecycle.exit_code, finalOffset: tail },
+                recipients: [attached],
+                closeAfter: attached,
+              })
+            } else if (generation !== attachedGeneration) {
+              catchup.push({
+                event: {
+                  type: "controller_changed",
+                  attachmentID: controller?.client.attachmentID ?? null,
+                  generation,
+                },
+                recipients: [attached],
+              })
+            }
+            attached.active = true
+            enqueue(catchup)
+          } catch {
+            detach(attached)
+            end(attached)
+          } finally {
+            activating = false
           }
-          if (info.lifecycle.status === "exited") {
-            c.onEvent({
-              type: "exited",
-              exitCode: info.lifecycle.exit_code,
-              finalOffset: info.output_tail,
-            })
-            c.onEnd()
-          } else clients.add(c)
         },
         detach() {
-          detach(c)
+          detach(attached)
         },
       }
     },

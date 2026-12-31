@@ -84,7 +84,7 @@ pub(super) fn completed(host: &mut dyn ReviewHost, sid: &str, base: String, dir:
 
 // Android-local commit history. The data reader is kept separate from Rune so
 // the same command/path logic can be exercised on a disposable host repository.
-pub use history_reader::{Commit, CommitError, CommitPreview, CommitRequest, HistoryError, StageError, StagePreview, StageSelection};
+pub use history_reader::{Commit, CommitError, CommitPreview, CommitRequest, HistoryError, StageError, StageOperation, StagePreview, StageSelection};
 mod history_reader {
     use std::{ffi::OsStr, io::Read, path::{Path, PathBuf}, process::{Command, ExitStatus, Stdio}, time::{Duration, Instant}};
 
@@ -742,11 +742,13 @@ mod history_reader {
     #[derive(Clone, Hash, Eq, PartialEq)]
     struct StageStamp { id: FileIdentity, bytes: u64, modified: Option<std::time::SystemTime>, #[cfg(unix)] ctime: (i64,i64) }
     #[derive(Clone, Hash, Eq, PartialEq)]
-    pub struct StageFile { pub path: String, pub old_mode: String, pub old_oid: String, pub new_mode: String, pub new_oid: String, stamp: StageStamp }
+    pub struct StageFile { pub path: String, pub old_mode: String, pub old_oid: String, pub new_mode: String, pub new_oid: String, stamp: Option<StageStamp> }
+    #[derive(Clone, Copy, Hash, Eq, PartialEq)]
+    pub enum StageOperation { Stage, Unstage }
     #[derive(Clone, Hash, Eq, PartialEq)]
-    pub struct StagePreview { pub branch: String, pub parent: String, pub files: Vec<StageFile>, index_oid: String, config_oid: String, index_id: FileIdentity, repo_id: FileIdentity, tree_id: FileIdentity }
+    pub struct StagePreview { pub operation: StageOperation, pub branch: String, pub parent: String, pub files: Vec<StageFile>, index_oid: String, config_oid: String, index_id: FileIdentity, repo_id: FileIdentity, tree_id: FileIdentity }
     #[derive(Clone)]
-    pub struct StageSelection { pub paths: Vec<String> }
+    pub struct StageSelection { pub operation: StageOperation, pub paths: Vec<String> }
     impl std::fmt::Debug for StageSelection {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("StageSelection(<private>)") }
     }
@@ -902,13 +904,13 @@ mod history_reader {
             }
             Ok(())
         }
-        fn tracked_head(&self, git: &Path, parent: &str, path: &str, deadline: Instant) -> Result<(), StageError> {
+        fn tracked_head(&self, git: &Path, parent: &str, path: &str, deadline: Instant) -> Result<(String,String), StageError> {
             let raw = self.stage_command(git, &["ls-tree", "-z", parent, "--", path], None, None, LIMIT, deadline)?;
             let row = raw.strip_suffix(&[0]).ok_or(StageError::NotTracked)?;
             let tab = row.iter().position(|b| *b == b'\t').ok_or(StageError::NotTracked)?;
             let fields: Vec<_> = std::str::from_utf8(&row[..tab]).map_err(|_| StageError::NotTracked)?.split(' ').collect();
             if row[tab+1..] != *path.as_bytes() || fields.len()!=3 || !matches!(fields[0], "100644" | "100755") || fields[1]!="blob" || !oid(fields[2]) { return Err(StageError::NotTracked); }
-            Ok(())
+            Ok((fields[0].to_owned(), fields[2].to_owned()))
         }
     }
     // The pinned Git's debug records are the exact index entry, stage and stat
@@ -976,7 +978,38 @@ mod history_reader {
         let stamp = StageStamp { id: identity(&after), bytes: after.len(), modified: after.modified().ok(), #[cfg(unix)] ctime: { use std::os::unix::fs::MetadataExt; (after.ctime(),after.ctime_nsec()) } };
         Ok(Captured { bytes, mode: mode.to_owned(), stamp })
     }
-    fn stage_snapshot(repo: &CommitRepo, git: &Path, home: &Path, paths: &[String], deadline: Instant) -> Result<(StagePreview, Vec<Captured>, IndexRecords), StageError> {
+    // Unstaging replaces a logical index entry with its existing HEAD
+    // blob/mode. It never follows, opens, stats, hashes or rewrites the
+    // corresponding working path, including a missing or linked file.
+    // Candidates come from the actual local index vs. HEAD, not session
+    // review metadata. The existing bounded raw parser refuses unsupported
+    // index changes; select only ordinary modified entries with no flags.
+    pub fn unstage_candidates(git: &Path, home: &Path, dir: &Path) -> Result<Vec<String>, StageError> {
+        let deadline = Instant::now()+Duration::from_secs(25);
+        stage_global_attributes(home)?;
+        let repo = commit_repo(home,dir,deadline)?;
+        let (_,config_oid)=repo.stage_policy(git,deadline)?;
+        let (branch,parent)=repo.stage_branch(git,deadline)?;
+        let index = repo.meta.join("index");
+        let index_id=path_identity(&index,false)?;
+        let before = index_bytes(&index)?;
+        let raw=repo.stage_command(git,&["diff","--cached","--raw","--no-abbrev","--no-renames","--no-ext-diff","--no-textconv","--no-color","--ignore-submodules=none","--ita-invisible-in-index","-z",&parent,"--"],None,None,LIMIT,deadline)?;
+        let staged = if raw.is_empty() { Vec::new() } else { parse_staged(&raw)? };
+        let records = read_index_records(&repo,git,None,deadline)?;
+        let mut candidates=Vec::new();
+        for f in staged {
+            if f.status!='M' || !stageable_path(&f.path) { continue; }
+            let Some(entry)=records.get(f.path.as_bytes()) else { continue; };
+            if entry.flags!="0" || entry.mode!=f.new_mode || entry.oid!=f.new_oid || !matches!(entry.mode.as_str(),"100644"|"100755") || !matches!(f.old_mode.as_str(),"100644"|"100755") { continue; }
+            candidates.push(f.path);
+        }
+        // This is a read-only list, not an authorization snapshot. Still
+        // reject a changed index/HEAD rather than show a mixed listing.
+        if index_bytes(&index)?!=before || path_identity(&index,false)?!=index_id || repo.stage_branch(git,deadline)?!=(branch,parent) || repo.stage_policy(git,deadline)?.1!=config_oid { return Err(StageError::Stale); }
+        stage_global_attributes(home)?;
+        Ok(candidates)
+    }
+    fn stage_snapshot(repo: &CommitRepo, git: &Path, home: &Path, paths: &[String], operation: StageOperation, deadline: Instant) -> Result<(StagePreview, Vec<Captured>, IndexRecords), StageError> {
         stage_global_attributes(home)?;
         if paths.is_empty() || paths.len() > MAX_SELECTED { return Err(StageError::Selection); }
         let unique: std::collections::BTreeSet<_> = paths.iter().collect();
@@ -993,29 +1026,49 @@ mod history_reader {
         let mut files = Vec::new(); let mut contents = Vec::new(); let mut total = 0usize;
         for path in unique {
             if !stageable_path(path) { return Err(StageError::UnsafePath); }
-            repo.tracked_head(git, &parent, path, deadline)?;
+            let (head_mode, head_oid) = repo.tracked_head(git, &parent, path, deadline)?;
             let old = records.get(path.as_bytes()).ok_or(StageError::NotTracked)?;
             // Skip-worktree/assume-unchanged/intent-to-add etc are an explicit
             // Git index intent, not ordinary tracked modifications.
             if old.flags != "0" || !matches!(old.mode.as_str(), "100644" | "100755") { return Err(StageError::NotTracked); }
-            // Validate and capture the physical tracked file before asking Git
-            // to resolve its attributes, so linked ancestors cannot redirect it.
-            let captured = capture_stage_file(repo, path, &old.mode, filemode)?;
-            repo.raw_attributes(git, path, deadline)?;
-            total += captured.bytes.len(); if total > MAX_STAGE_BYTES { return Err(StageError::TooLarge); }
-            let new_oid = repo.raw_hash(git, &captured.bytes, false, deadline)?;
-            if new_oid == old.oid && captured.mode == old.mode { return Err(StageError::NoChange); }
-            files.push(StageFile { path: path.clone(), old_mode: old.mode.clone(), old_oid: old.oid.clone(), new_mode: captured.mode.clone(), new_oid, stamp: captured.stamp.clone() });
-            contents.push(captured);
+            let (new_mode,new_oid,stamp) = match operation {
+                StageOperation::Stage => {
+                    // Validate and capture the physical tracked file before
+                    // resolving attributes, so linked ancestors cannot redirect it.
+                    let captured = capture_stage_file(repo, path, &old.mode, filemode)?;
+                    repo.raw_attributes(git, path, deadline)?;
+                    total += captured.bytes.len(); if total > MAX_STAGE_BYTES { return Err(StageError::TooLarge); }
+                    let new_oid = repo.raw_hash(git, &captured.bytes, false, deadline)?;
+                    let result=(captured.mode.clone(),new_oid,Some(captured.stamp.clone()));
+                    contents.push(captured);
+                    result
+                }
+                StageOperation::Unstage => {
+                    // Validate the existing HEAD object without reading its
+                    // contents or allowing lazy fetch. Never create an object.
+                    // The logical path is already safe and regular in both
+                    // index and HEAD. The working path is not consulted.
+                    let kind=repo.stage_command(git,&["cat-file","-t",&head_oid],None,None,32,deadline)?;
+                    if !matches!(kind.as_slice(),b"blob\n"|b"blob\r\n") { return Err(CommitError::Invalid.into()); }
+                    (head_mode,head_oid,None)
+                }
+            };
+            if new_oid == old.oid && new_mode == old.mode { return Err(StageError::NoChange); }
+            files.push(StageFile { path: path.clone(), old_mode: old.mode.clone(), old_oid: old.oid.clone(), new_mode, new_oid, stamp });
         }
         if index_bytes(&index)? != bytes || path_identity(&index,false)? != index_id || path_identity(&repo.meta,true)? != repo_id || path_identity(&repo.tree,true)? != tree_id || repo.stage_branch(git, deadline)? != (branch.clone(), parent.clone()) || repo.stage_policy(git, deadline)?.1 != config_oid { return Err(StageError::Stale); }
         stage_global_attributes(home)?;
-        Ok((StagePreview { branch, parent, files, index_oid, config_oid, index_id, repo_id, tree_id }, contents, records))
+        Ok((StagePreview { operation, branch, parent, files, index_oid, config_oid, index_id, repo_id, tree_id }, contents, records))
     }
     pub fn preview_stage(git: &Path, home: &Path, dir: &Path, paths: &[String]) -> Result<StagePreview, StageError> {
         let deadline = Instant::now() + Duration::from_secs(25);
         let repo = commit_repo(home, dir, deadline)?;
-        stage_snapshot(&repo, git, home, paths, deadline).map(|(preview, _, _)| preview)
+        stage_snapshot(&repo, git, home, paths, StageOperation::Stage, deadline).map(|(preview, _, _)| preview)
+    }
+    pub fn preview_unstage(git: &Path, home: &Path, dir: &Path, paths: &[String]) -> Result<StagePreview, StageError> {
+        let deadline = Instant::now()+Duration::from_secs(25);
+        let repo=commit_repo(home,dir,deadline)?;
+        stage_snapshot(&repo,git,home,paths,StageOperation::Unstage,deadline).map(|(preview,_,_)| preview)
     }
     // Validate the new index has exactly the approved OID/mode changes and
     // every unselected entry (including Git debug stat/flag fields) is identical.
@@ -1106,7 +1159,18 @@ mod history_reader {
     pub fn stage_selected(git: &Path, home: &Path, dir: &Path, request: &StagePreview) -> Result<usize, StageError> {
         stage_selected_with(git, home, dir, request, |_,_| Ok(()))
     }
-    pub(super) fn stage_selected_with(git: &Path, home: &Path, dir: &Path, request: &StagePreview, mut barrier: impl FnMut(StageStep,&Path)->Result<(),StageError>) -> Result<usize, StageError> {
+    pub(super) fn stage_selected_with(git: &Path, home: &Path, dir: &Path, request: &StagePreview, barrier: impl FnMut(StageStep,&Path)->Result<(),StageError>) -> Result<usize, StageError> {
+        if request.operation!=StageOperation::Stage { return Err(StageError::Selection); }
+        change_index_with(git,home,dir,request,barrier)
+    }
+    pub fn unstage_selected(git: &Path, home: &Path, dir: &Path, request: &StagePreview) -> Result<usize, StageError> {
+        unstage_selected_with(git,home,dir,request,|_,_|Ok(()))
+    }
+    pub(super) fn unstage_selected_with(git: &Path, home: &Path, dir: &Path, request: &StagePreview, barrier: impl FnMut(StageStep,&Path)->Result<(),StageError>) -> Result<usize, StageError> {
+        if request.operation!=StageOperation::Unstage { return Err(StageError::Selection); }
+        change_index_with(git,home,dir,request,barrier)
+    }
+    fn change_index_with(git: &Path, home: &Path, dir: &Path, request: &StagePreview, mut barrier: impl FnMut(StageStep,&Path)->Result<(),StageError>) -> Result<usize, StageError> {
         use std::{io::{Write,Seek,SeekFrom}, sync::atomic::{AtomicU64,Ordering}, time::{SystemTime,UNIX_EPOCH}};
         let deadline = Instant::now() + Duration::from_secs(45);
         stage_global_attributes(home)?;
@@ -1125,15 +1189,25 @@ mod history_reader {
             let index = repo.meta.join("index");
             let original = index_bytes(&index)?;
             let paths: Vec<_> = request.files.iter().map(|f| f.path.clone()).collect();
-            let (snapshot, contents, before) = stage_snapshot(&repo,git,home,&paths,deadline).map_err(|e| if matches!(e,StageError::NoChange|StageError::NotTracked) { StageError::Stale } else { e })?;
+            let (snapshot, contents, before) = stage_snapshot(&repo,git,home,&paths,request.operation,deadline).map_err(|e| if matches!(e,StageError::NoChange|StageError::NotTracked) { StageError::Stale } else { e })?;
             if &snapshot!=request || index_bytes(&index)?!=original { return Err(StageError::Stale); }
             let mut temp = TempIndex::create(repo.meta.join(format!("ocm-stage-index-{nonce}")))?;
             let mut output = std::fs::OpenOptions::new().create_new(true).write(true).open(&temp.path).map_err(|_| CommitError::Busy)?;
             let written=output.write_all(&original); drop(output); temp.adopt_index()?; written.map_err(|_| CommitError::Failed)?;
             let mut updates=Vec::new();
-            for (f,data) in snapshot.files.iter().zip(contents) {
-                let oid=repo.raw_hash(git,&data.bytes,true,deadline)?;
-                if oid!=f.new_oid { return Err(StageError::Stale); }
+            if snapshot.operation==StageOperation::Stage {
+                if contents.len()!=snapshot.files.len() { return Err(CommitError::Invalid.into()); }
+                for (f,data) in snapshot.files.iter().zip(contents) {
+                    let oid=repo.raw_hash(git,&data.bytes,true,deadline)?;
+                    if oid!=f.new_oid { return Err(StageError::Stale); }
+                }
+            } else if !contents.is_empty() {
+                return Err(CommitError::Invalid.into());
+            }
+            // Unstage never hashes/writes working content; these entries
+            // target existing verified HEAD blobs. Both actions preserve the
+            // other index records and use the same owned atomic lock.
+            for f in &snapshot.files {
                 updates.extend_from_slice(format!("{} {}\t{}\0",f.new_mode,f.new_oid,f.path).as_bytes());
             }
             repo.stage_command(git,&["update-index","-z","--index-info"],Some(&updates),Some(&temp.path),LIMIT,deadline)?;
@@ -1146,7 +1220,7 @@ mod history_reader {
             verify_stage_refs(&repo,git,&snapshot,deadline,|held| {
                 barrier(StageStep::Prepared,&repo.meta)?;
                 let fresh=commit_repo(home,dir,deadline)?;
-                let (now,_,_) = stage_snapshot(&fresh,git,home,&paths,deadline).map_err(|e| if matches!(e,StageError::NoChange|StageError::NotTracked) { StageError::Stale } else { e })?;
+                let (now,_,_) = stage_snapshot(&fresh,git,home,&paths,request.operation,deadline).map_err(|e| if matches!(e,StageError::NoChange|StageError::NotTracked) { StageError::Stale } else { e })?;
                 if fresh.meta!=repo.meta || now!=snapshot || !held() || !lock.owns() || !temp.owns_index() || index_bytes(&index)?!=original { return Err(StageError::Stale); }
                 // Git's index.lock convention: fill the exclusively-owned lock,
                 // fsync, then atomic rename over the old index. The worktree is
@@ -1157,10 +1231,10 @@ mod history_reader {
                 lock.expected=replacement;
                 lock.file.sync_all().map_err(|_| CommitError::Failed)?;
                 barrier(StageStep::BeforeInstall,&lock.path)?;
-                // File content may have changed even while ordinary Git writers
-                // are excluded. Compare the approved blob/mode once more just
-                // before publication. No later file bytes are ever staged.
-                let (last,_,_) = stage_snapshot(&fresh,git,home,&paths,deadline).map_err(|e| if matches!(e,StageError::NoChange|StageError::NotTracked) { StageError::Stale } else { e })?;
+                // Stage re-captures approved physical content; unstage only
+                // rechecks the approved logical index/HEAD entries. Both
+                // revalidate repo, refs, index and locks before publication.
+                let (last,_,_) = stage_snapshot(&fresh,git,home,&paths,request.operation,deadline).map_err(|e| if matches!(e,StageError::NoChange|StageError::NotTracked) { StageError::Stale } else { e })?;
                 if last!=snapshot || !held() || !lock.owns() || index_bytes(&index)?!=original { return Err(StageError::Stale); }
                 std::fs::rename(&lock.path,&index).map_err(|_| CommitError::Failed)?;
                 lock.installed=true;
@@ -1506,9 +1580,9 @@ pub(super) fn commit_completed(host: &mut dyn ReviewHost, sid: &str, base: &str,
 #[derive(Hash)]
 enum StagePhase {
     Choosing { candidates: Vec<String>, selected: std::collections::BTreeSet<String>, truncated: bool },
-    Loading, Ready(StagePreview), Running, Done(Result<usize, StageError>), Failed(StageError),
+    Discovering, Loading, Ready(StagePreview), Running, Done(Result<usize, StageError>), Failed(StageError),
 }
-struct StageOpen { sid: String, base: String, dir: String, generation: u64, phase: StagePhase, queue: Option<std::sync::Weak<()>> }
+struct StageOpen { sid: String, base: String, dir: String, generation: u64, operation: StageOperation, phase: StagePhase, queue: Option<std::sync::Weak<()>> }
 impl StageOpen {
     fn alive(&self) -> bool { self.queue.as_ref().is_none_or(|q| q.strong_count()>0) }
     fn matches(&self,sid:&str,base:&str,dir:&str)->bool { self.sid==sid&&self.base==base&&self.dir==dir }
@@ -1519,7 +1593,7 @@ impl std::hash::Hash for StageUi {
     fn hash<H:std::hash::Hasher>(&self,h:&mut H) {
         use std::hash::Hash;
         self.next.hash(h);
-        self.open.as_ref().map(|o|(&o.sid,&o.base,&o.dir,o.generation,&o.phase,o.alive())).hash(h);
+        self.open.as_ref().map(|o|(&o.sid,&o.base,&o.dir,o.generation,o.operation,&o.phase,o.alive())).hash(h);
     }
 }
 impl StageUi {
@@ -1528,11 +1602,21 @@ impl StageUi {
 }
 pub fn read_stage_preview(server:&opencode_kit::client::Server,base:&str,dir:&str,selection:&StageSelection)->Result<StagePreview,StageError>{
     let (git,home)=commit_paths(server,base)?;
-    history_reader::preview_stage(&git,&home,std::path::Path::new(dir),&selection.paths)
+    match selection.operation {
+        StageOperation::Stage=>history_reader::preview_stage(&git,&home,std::path::Path::new(dir),&selection.paths),
+        StageOperation::Unstage=>history_reader::preview_unstage(&git,&home,std::path::Path::new(dir),&selection.paths),
+    }
+}
+pub fn read_unstage_candidates(server:&opencode_kit::client::Server,base:&str,dir:&str)->Result<Vec<String>,StageError>{
+    let (git,home)=commit_paths(server,base)?;
+    history_reader::unstage_candidates(&git,&home,std::path::Path::new(dir))
 }
 pub fn write_stage(server:&opencode_kit::client::Server,base:&str,dir:&str,request:&StagePreview)->Result<usize,StageError>{
     let (git,home)=commit_paths(server,base)?;
-    history_reader::stage_selected(&git,&home,std::path::Path::new(dir),request)
+    match request.operation {
+        StageOperation::Stage=>history_reader::stage_selected(&git,&home,std::path::Path::new(dir),request),
+        StageOperation::Unstage=>history_reader::unstage_selected(&git,&home,std::path::Path::new(dir),request),
+    }
 }
 fn stage_error(error:&StageError)->&'static str {
     match error {
@@ -1550,6 +1634,19 @@ fn stage_error(error:&StageError)->&'static str {
         StageError::Guard(CommitError::Failed) => wording("Не удалось добавить файлы в индекс. Проверьте состояние Git.","Could not stage files. Check Git status."),
         StageError::Guard(CommitError::NoStaged) => wording("Индекс Git недоступен.","Git index is unavailable."),
         StageError::Guard(error) => commit_error(error),
+    }
+}
+fn stage_action_error(error:&StageError,operation:StageOperation)->&'static str {
+    if operation==StageOperation::Stage { return stage_error(error); }
+    match error {
+        StageError::UnsafePath=>wording("Небезопасный путь или вероятно секретное имя; индекс не изменён.","Unsafe path or likely secret filename; no index change."),
+        StageError::NotTracked=>wording("Поддерживаются только обычные файлы в HEAD и индексе, без специальных флагов.","Only regular tracked HEAD and index entries, without special flags, are supported."),
+        StageError::NoChange=>wording("Выбранный файл уже не подготовлен к коммиту. Проверьте выбор заново.","A selected file is already unstaged. Review your selection again."),
+        StageError::Uncertain=>wording("Результат снятия с индекса неизвестен. Проверьте индекс перед повтором.","Unstaging outcome is unknown. Check the index before retrying."),
+        StageError::Guard(CommitError::Outside)=>wording("Снятие с индекса доступно только в локальном проекте OpenCode.","Unstaging is available only in a local OpenCode project."),
+        StageError::Guard(CommitError::Failed)=>wording("Не удалось снять файлы с индекса. Проверьте состояние Git.","Could not unstage files. Check Git status."),
+        StageError::Conversion=>wording("Настройки преобразования или атрибуты Git не поддерживаются в этой панели. Используйте терминал.","Git conversion settings or attributes are unsupported in this panel; use the terminal."),
+        _=>stage_error(error),
     }
 }
 fn stage_target(host:&dyn ReviewHost,sid:&str)->Option<(String,String)> {
@@ -1587,8 +1684,27 @@ pub fn stage_button<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
             if stage_target(s,&sid)!=Some((base.clone(),dir.clone())){return;}
             let (candidates,truncated)=stage_candidates(s,&sid,&base);
             let state=&mut s.review_mut().git_stage;state.next=state.next.wrapping_add(1);
-            state.open=Some(StageOpen{sid:sid.clone(),base:base.clone(),dir:dir.clone(),generation:state.next,phase:StagePhase::Choosing{candidates,selected:Default::default(),truncated},queue:None});
+            state.open=Some(StageOpen{sid:sid.clone(),base:base.clone(),dir:dir.clone(),generation:state.next,operation:StageOperation::Stage,phase:StagePhase::Choosing{candidates,selected:Default::default(),truncated},queue:None});
             tx.instant();
+        }))
+}
+pub fn unstage_button<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
+    let (base,dir)=stage_target(host,sid)?;
+    let state=&host.review().git_stage;
+    if state.for_session(sid,&base,&dir).is_some(){return None;}
+    let disabled=state.busy()||host.review().git_commit.busy();
+    let label=wording("Снять отслеживаемые файлы с индекса","Unstage tracked files");
+    let sid=sid.to_owned();
+    Some(row().key("android-git-unstage-button").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed)
+        .child(text(label).font(UI_MED).color(p.text).wrap())
+        .on_press(move|s:&mut H,tx:&mut Tx|{
+            if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_stage.busy()||s.review().git_commit.busy(){return;}
+            if s.review().git_stage.for_session(&sid,&base,&dir).is_some(){return;}
+            let queue=s.server_jobs_token();
+            let state=&mut s.review_mut().git_stage;state.next=state.next.wrapping_add(1);
+            let generation=state.next;
+            state.open=Some(StageOpen{sid:sid.clone(),base:base.clone(),dir:dir.clone(),generation,operation:StageOperation::Unstage,phase:StagePhase::Discovering,queue});
+            s.spawn_job(ReviewJob::ListGitUnstage{session_id:sid.clone(),base:base.clone(),dir:dir.clone(),generation});tx.instant();
         }))
 }
 pub fn stage_panel<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
@@ -1596,13 +1712,14 @@ pub fn stage_panel<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
     if !host.android_stage_target_active(sid) { return None; }
     let (base,dir)=commit_here(host,sid)?;
     let open=host.review().git_stage.for_session(sid,&base,&dir)?;
+    let unstage=open.operation==StageOperation::Unstage;
     let mut list=col().key("android-git-stage-list").w_full().min_w(0.0).gap(10.0).px(12.0).py(10.0)
-        .child(text(wording("Только отслеживаемые файлы","Tracked files only")).font(UI_MED).color(p.text).wrap())
+        .child(text(if unstage{wording("Снятие с индекса: только отслеживаемые файлы","Unstage tracked files only")}else{wording("Только отслеживаемые файлы","Tracked files only")}).font(UI_MED).color(p.text).wrap())
         .child(text(dir.clone()).font(UI).color(p.muted).wrap_anywhere());
     match &open.phase{
         StagePhase::Choosing{candidates,selected,truncated}=>{
-            list=list.child(text(wording("Выберите конкретные изменённые файлы. Новые файлы и известные имена секретов исключены. Просмотрите содержимое: секрет может находиться в любом файле.","Choose specific modified files. New files and known secret filenames are excluded. Review content: secrets can exist in any file.")).font(UI).color(p.muted).wrap());
-            if candidates.is_empty(){list=list.child(text(wording("Нет обычных изменённых файлов в списке.","No eligible modified files in this list.")).font(UI).color(p.muted).wrap());}
+            list=list.child(text(if unstage{wording("Выберите файлы, изменения которых уже в индексе. Добавления и удаления в индексе и вероятно секретные пути исключены. Рабочие файлы, даже отсутствующие, не затрагиваются.","Choose specifically staged modified files. Staged additions, staged deletions and likely secret paths are excluded. Working files, even missing ones, are not touched.")}else{wording("Выберите конкретные изменённые файлы. Новые файлы и известные имена секретов исключены. Просмотрите содержимое: секрет может находиться в любом файле.","Choose specific modified files. New files and known secret filenames are excluded. Review content: secrets can exist in any file.")}).font(UI).color(p.muted).wrap());
+            if candidates.is_empty(){list=list.child(text(if unstage{wording("Нет подходящих подготовленных изменений.","No eligible staged tracked files in this list.")}else{wording("Нет обычных изменённых файлов в списке.","No eligible modified files in this list.")}).font(UI).color(p.muted).wrap());}
             if *truncated{list=list.child(text(wording("Первые 120 кандидатов; для остальных используйте терминал.","First 120 candidates; use the terminal for others.")).font(UI).color(p.muted).wrap());}
             for path in candidates{
                 let selected_now=selected.contains(path);
@@ -1632,27 +1749,29 @@ pub fn stage_panel<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
                         let Some(open)=s.review().git_stage.for_session(&sid,&base,&dir).filter(|o|o.generation==generation)else{return;};
                         let StagePhase::Choosing{selected,..}=&open.phase else{return;};
                         if selected.is_empty()||selected.len()>20{return;}
-                        let selection=StageSelection{paths:selected.iter().cloned().collect()};
+                        let selection=StageSelection{operation:open.operation,paths:selected.iter().cloned().collect()};
                         let queue=s.server_jobs_token();
                         if let Some(open)=&mut s.review_mut().git_stage.open{open.phase=StagePhase::Loading;open.queue=queue;}
                         s.spawn_job(ReviewJob::PreviewGitStage{session_id:sid.clone(),base:base.clone(),dir:dir.clone(),generation,selection});tx.instant();
                     }));
         }
-        StagePhase::Loading if open.alive()=>list=list.child(text(wording("Проверяю содержимое и индекс…","Checking current content and index…")).font(UI).color(p.muted).wrap()),
-        StagePhase::Running if open.alive()=>list=list.child(text(wording("Добавляю выбранные файлы…","Staging selected files…")).font(UI).color(p.muted).wrap()),
-        StagePhase::Loading|StagePhase::Running=>list=list.child(text(stage_error(&StageError::Uncertain)).font(UI).color(p.danger).wrap()),
-        StagePhase::Failed(error)|StagePhase::Done(Err(error))=>list=list.child(text(stage_error(error)).font(UI).color(p.danger).wrap()),
-        StagePhase::Done(Ok(count))=>list=list.child(text(format!("{}: {}",wording("Добавлено файлов","Files staged"),count)).font(UI_MED).color(p.text).wrap()).child(text(wording("Можно создать коммит из индекса.","You can now commit the staged changes.")).font(UI).color(p.muted).wrap()),
+        StagePhase::Discovering if open.alive()=>list=list.child(text(wording("Поиск подготовленных изменений в индексе Git.","Reading actually staged changes from the Git index.")).font(UI).color(p.muted).wrap()),
+        StagePhase::Discovering=>list=list.child(text(wording("Не удалось прочитать список. Вернитесь назад и повторите.","Could not read the list. Go back and retry.")).font(UI).color(p.danger).wrap()),
+        StagePhase::Loading if open.alive()=>list=list.child(text(if unstage{wording("Проверка выбранных записей индекса и HEAD.","Checking selected index entries and HEAD.")}else{wording("Проверяю содержимое и индекс…","Checking current content and index…")}).font(UI).color(p.muted).wrap()),
+        StagePhase::Running if open.alive()=>list=list.child(text(if unstage{wording("Снятие выбранных файлов с индекса.","Unstaging selected files.")}else{wording("Добавляю выбранные файлы…","Staging selected files…")}).font(UI).color(p.muted).wrap()),
+        StagePhase::Loading|StagePhase::Running=>list=list.child(text(stage_action_error(&StageError::Uncertain,open.operation)).font(UI).color(p.danger).wrap()),
+        StagePhase::Failed(error)|StagePhase::Done(Err(error))=>list=list.child(text(stage_action_error(error,open.operation)).font(UI).color(p.danger).wrap()),
+        StagePhase::Done(Ok(count))=>list=list.child(text(format!("{}: {}",if unstage{wording("Снято с индекса","Files unstaged")}else{wording("Добавлено файлов","Files staged")},count)).font(UI_MED).color(p.text).wrap()).child(text(if unstage{wording("Изменён только индекс. Рабочие файлы не затронуты.","Only the index was changed. Working files remain untouched.")}else{wording("Можно создать коммит из индекса.","You can now commit the staged changes.")}).font(UI).color(p.muted).wrap()),
         StagePhase::Ready(preview)=>{
             list=list.child(text(format!("{}: {}",wording("Ветка","Branch"),preview.branch.strip_prefix("refs/heads/").unwrap_or(&preview.branch))).font(UI_MED).color(p.text).wrap_anywhere())
                 .child(text(format!("{}: {}",wording("Родительский коммит","Parent commit"),preview.parent)).font(UI).color(p.muted).wrap_anywhere())
-                .child(text(wording("В индекс попадёт всё текущее содержимое выбранных файлов, включая ещё не добавленные части. Остальные файлы и рабочая папка не изменятся. Проверьте секреты. Показаны режимы и ID объектов, а не содержимое.","Staging includes all current content of selected files, including unstaged hunks. Other files and the working tree remain unchanged. Review secrets. Modes and object IDs are shown, not content.")).font(UI).color(p.muted).wrap());
+                .child(text(if unstage{wording("Выбранные записи индекса будут возвращены к HEAD. Рабочие файлы не изменятся. ВНИМАНИЕ: фрагменты, которые существуют только в индексе, будут исключены из подготовленного снимка и не восстановятся в рабочем файле. Показаны режимы и ID объектов, а не содержимое.","Selected index entries will return to HEAD; working files stay unchanged. WARNING: staged-only hunks not present in the working file will be removed from the staged snapshot; they will not be restored to the working file. Modes and object IDs are shown, not content.")}else{wording("В индекс попадёт всё текущее содержимое выбранных файлов, включая ещё не добавленные части. Остальные файлы и рабочая папка не изменятся. Проверьте секреты. Показаны режимы и ID объектов, а не содержимое.","Staging includes all current content of selected files, including unstaged hunks. Other files and the working tree remain unchanged. Review secrets. Modes and object IDs are shown, not content.")}).font(UI).color(if unstage{p.danger}else{p.muted}).wrap());
             for f in &preview.files{
                 let detail=format!("{} {}… → {} {}…",f.old_mode,&f.old_oid[..12],f.new_mode,&f.new_oid[..12]);
                 list=list.child(col().w_full().min_w(0.0).gap(3.0).label(format!("{}: {} {} → {} {}",f.path,f.old_mode,f.old_oid,f.new_mode,f.new_oid))
                     .child(text(f.path.clone()).font(UI_MED).color(p.text).wrap_anywhere()).child(text(detail).font(UI).color(p.muted).wrap_anywhere()));
             }
-            let label=wording("Добавить выбранные файлы в индекс","Stage selected files");
+            let label=if unstage{wording("Снять выбранные файлы с индекса","Unstage selected files (index only)")}else{wording("Добавить выбранные файлы в индекс","Stage selected files")};
             let disabled=stage_target(host,sid).is_none()||host.review().git_commit.busy();
             let sid=sid.to_owned();let generation=open.generation;
             list=list.child(row().key("android-git-stage-confirm").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed).child(text(label).font(UI_MED).color(p.text).wrap())
@@ -1660,6 +1779,7 @@ pub fn stage_panel<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
                     if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_commit.busy(){return;}
                     let Some(open)=s.review().git_stage.for_session(&sid,&base,&dir).filter(|o|o.generation==generation)else{return;};
                     let StagePhase::Ready(preview)=&open.phase else{return;};
+                    if preview.operation!=open.operation{return;}
                     let request=preview.clone();let queue=s.server_jobs_token();
                     if let Some(open)=&mut s.review_mut().git_stage.open{open.phase=StagePhase::Running;open.queue=queue;}
                     s.spawn_job(ReviewJob::StageTrackedFiles{session_id:sid.clone(),base:base.clone(),dir:dir.clone(),generation,request});tx.instant();
@@ -1668,10 +1788,18 @@ pub fn stage_panel<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
     }
     Some(scroller("android-git-stage-scroll").bar(Bar::MenuScroll).build::<H>(p,col().w_full().grow(1.0).min_h(0.0),list))
 }
+pub(super) fn unstage_candidates_completed(host:&mut dyn ReviewHost,sid:&str,base:&str,dir:&str,generation:u64,result:Result<Vec<String>,StageError>,tx:&mut Tx){
+    let Some(open)=&mut host.review_mut().git_stage.open else{return;};
+    if !open.matches(sid,base,dir)||open.generation!=generation||open.operation!=StageOperation::Unstage||!matches!(open.phase,StagePhase::Discovering){return;}
+    open.phase=match result{
+        Ok(candidates)=>StagePhase::Choosing{candidates,selected:Default::default(),truncated:false},
+        Err(error)=>StagePhase::Failed(error),
+    };tx.instant();
+}
 pub(super) fn stage_preview_completed(host:&mut dyn ReviewHost,sid:&str,base:&str,dir:&str,generation:u64,result:Result<StagePreview,StageError>,tx:&mut Tx){
     let Some(open)=&mut host.review_mut().git_stage.open else{return;};
     if !open.matches(sid,base,dir)||open.generation!=generation||!matches!(open.phase,StagePhase::Loading){return;}
-    open.phase=match result{Ok(preview)=>StagePhase::Ready(preview),Err(error)=>StagePhase::Failed(error)};tx.instant();
+    open.phase=match result{Ok(preview) if preview.operation==open.operation=>StagePhase::Ready(preview),Ok(_)=>StagePhase::Failed(StageError::Stale),Err(error)=>StagePhase::Failed(error)};tx.instant();
 }
 pub(super) fn stage_completed(host:&mut dyn ReviewHost,sid:&str,base:&str,dir:&str,generation:u64,result:Result<usize,StageError>,tx:&mut Tx){
     let success=result.is_ok();

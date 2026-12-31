@@ -7,6 +7,7 @@ import { mobileLocale } from "./mobile-locale"
 import { mobileAttachments } from "./mobile-attachments"
 import { taskLinks } from "./task-links"
 import { projectSkillPreview } from "./project-skill-preview"
+import { projectExportDocuments, projectExportLayout } from "./project-export-ui"
 import { touchFixes } from "./touch-fixes"
 import versions from "../versions.json"
 
@@ -168,7 +169,12 @@ export function prepare(device = true) {
   mkdirSync(androidModules, { recursive: true })
   put(join(androidModules, "project_zip.rs"), read(join(root, "android/project_zip.rs")))
   put(join(androidModules, "import.rs"), read(join(root, "android/phone/import.rs")))
-  documents(adapt)
+  if (device) {
+    put(join(androidModules, "project_export.rs"), read(join(root, "android/project_export.rs")))
+    put(join(androidModules, "project_export_handoff.rs"), read(join(root, "android/phone/project_export_handoff.rs")))
+    put(join(androidModules, "export.rs"), read(join(root, "android/phone/export.rs")))
+  }
+  documents(device ? projectExportDocuments(adapt) : adapt)
   // Android has one SurfaceView, so it cannot use Desktop's multi-window loop. Get the same
   // persistent first window ID as the desktop launcher. An empty ID drops every tab/draft write.
   adapt("features/windows/src/registry.rs", (src) =>
@@ -185,7 +191,7 @@ export function prepare(device = true) {
     if (device) adapt(path, change)
     else put(join(desktop, path), threadLocals(path, read(join(base, path))))
   }
-  phoneLayout(mobileLocale(touchFixes(mobile)))
+  phoneLayout(mobileLocale(touchFixes(projectExportLayout(mobile))))
   mobileAttachments(mobile)
   taskLinks(mobile)
   projectSkillPreview(mobile)

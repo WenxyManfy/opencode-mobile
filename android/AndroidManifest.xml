@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="dev.ocmobile.app.preview" android:versionCode="18" android:versionName="0.5.4-preview">
+    package="dev.ocmobile.app.preview" android:versionCode="19" android:versionName="0.5.5-preview">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -35,6 +35,15 @@
         <activity android:name=".WebPreviewActivity" android:exported="false"
             android:process=":webpreview" android:excludeFromRecents="true"
             android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection" />
+        <!-- Explicit public HTTPS text only, isolated from the coding process and offline HTML viewer. -->
+        <activity android:name=".PublicReaderActivity" android:exported="false"
+            android:process=":publicreader" android:excludeFromRecents="true"
+            android:hardwareAccelerated="false" android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection" />
+        <!-- Local project ZIP preview/save; one-shot in-process token only. -->
+        <activity android:name=".ProjectZipExportActivity" android:exported="false"
+            android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection" />
         <service android:name=".AgentService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

@@ -5,6 +5,8 @@ import versions from "../versions.json"
 import git from "../android/git.json"
 import binaries from "../android/git-binaries.json"
 import { verifyGitSources } from "./git-sources"
+import { checkPrivateActivity, checkPublicReaderManifest, publicReaderLibrary, publicReaderNotice, publicReaderOpen } from "./public-reader"
+import { projectZipMarker } from "./project-export-saf"
 import { android, llvm } from "./native"
 import { apk, dirs, run, sha, signer, staging, tools, work } from "./tools"
 import { service } from "./bundle"
@@ -121,6 +123,8 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   assert.ok(!xml.includes("android.permission.MANAGE_EXTERNAL_STORAGE"))
   const entries = run(["jar", "tf", path]).split(/\r?\n/)
   checkReleaseContents(xml, entries)
+  checkPublicReaderManifest(xml)
+  checkPrivateActivity(xml, ".ProjectZipExportActivity")
   assert.ok(entries.includes("assets/licenses/Bun.md"))
   for (const name of [
     "OpenCode.txt",
@@ -144,6 +148,9 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   const search = `lib/${android.abi}/librg.so`
   const app = `lib/${android.abi}/libopencode_mobile.so`
   const documents = `lib/${android.abi}/libproject_documents.so`
+  const reader = `lib/${android.abi}/${publicReaderLibrary}`
+  const readerNotice = `assets/licenses/${publicReaderNotice}`
+  for (const file of [reader, readerNotice]) assert.equal(entries.filter((entry) => entry === file).length, 1, file)
   const script = "assets/server.mjs"
   const commands =
     Number(versionCode) >= 10
@@ -152,7 +159,7 @@ export async function verify(path: string, compareBundle = false, folder = "veri
           expected,
         }))
       : []
-  const executables = commands.filter((c) => c.path.endsWith(".so")).map((c) => c.path)
+  const executables = [...commands.filter((c) => c.path.endsWith(".so")).map((c) => c.path), reader]
   if (commands.length) {
     assert.ok(entries.includes("assets/git.json"))
     run(["jar", "xf", path, "assets/git.json", ...commands.map((c) => c.path)], dir)
@@ -160,12 +167,14 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     for (const c of commands) assert.equal(await sha(join(dir, c.path)), c.expected, c.path)
   }
   assert.ok(entries.includes(script) && !entries.includes("assets/runtime.mjs"))
-  run(["jar", "xf", path, app, bin, search, documents, "classes.dex", "assets/versions.json", script], dir)
+  run(["jar", "xf", path, app, bin, search, documents, reader, readerNotice, "classes.dex", "assets/versions.json", script], dir)
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "assets/versions.json"), "utf8")), versions)
   if (compareBundle) {
     assert.equal(await sha(join(dir, script)), await sha(service), "Unexpected server bundle")
     assert.equal(await sha(join(dir, app)), await sha(join(staging, app)), "Unexpected Desktop library")
     assert.equal(await sha(join(dir, search)), await sha(join(staging, search)), "Unexpected ripgrep")
+    assert.equal(await sha(join(dir, reader)), await sha(join(staging, reader)), "Unexpected public reader executable")
+    assert.equal(await sha(join(dir, readerNotice)), await sha(join(staging, readerNotice)), "Unexpected public reader notices")
     assert.equal(
       await sha(join(dir, documents)),
       await sha(join(staging, documents)),
@@ -173,6 +182,9 @@ export async function verify(path: string, compareBundle = false, folder = "veri
     )
   }
   const desktop = readFileSync(join(dir, app))
+  assert.ok(desktop.includes(publicReaderOpen), "Missing explicit public reader action")
+  assert.ok(desktop.includes(projectZipMarker), "Missing local project ZIP action")
+  assert.ok(readFileSync(join(dir, readerNotice), "utf8").includes("=== ureq 3.5.0 ("), "Missing reader transport notice")
   if (commands.length) {
     assert.ok(desktop.includes("directory-picker-zip"), "Missing project ZIP picker")
     assert.ok(desktop.includes("android-git-init") && desktop.includes("/api/vcs/init?"))
@@ -205,6 +217,8 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   }
   assert.equal(await sha(join(dir, bin)), android.bunSha256)
   const dex = readFileSync(join(dir, "classes.dex"))
+  for (const token of ["Ldev/ocmobile/app/preview/PublicReaderActivity;", "Ldev/ocmobile/app/preview/PublicReaderWire;", publicReaderLibrary, publicReaderOpen, "Ldev/ocmobile/app/preview/ProjectZipExportActivity;", projectZipMarker, "dev.ocmobile.project_zip_token", "takeProjectZip", "canSaveProjectZip", "releaseProjectZip"])
+    assert.ok(dex.includes(token), token)
   if (Number(versionCode) >= 13) {
     for (const name of [
       "POST_NOTIFICATIONS",
@@ -287,6 +301,8 @@ export async function verify(path: string, compareBundle = false, folder = "veri
   assert.ok(dex.includes("renameEntry"))
   const exports = run([join(llvm, "llvm-nm"), "--dynamic", "--defined-only", join(dir, app)])
   assert.match(exports, /\bJNI_OnLoad\b/)
+  for (const method of ["takeProjectZip", "canSaveProjectZip", "releaseProjectZip"])
+    assert.ok(exports.includes("Java_dev_ocmobile_app_preview_ProjectZipExportActivity_" + method), "Missing private ZIP JNI: " + method)
   const imports = run([join(llvm, "llvm-readelf"), "--dyn-syms", "-W", join(dir, app)])
   for (const symbol of ["malloc", "calloc", "realloc", "free", "posix_memalign"]) {
     assert.match(

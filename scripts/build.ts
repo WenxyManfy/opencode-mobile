@@ -5,6 +5,7 @@ import { compile, output } from "./desktop"
 import { bundle, service } from "./bundle"
 import { dex } from "./dex"
 import { ripgrep } from "./ripgrep"
+import { buildPublicReader, publicReaderLibrary, publicReaderNotice } from "./public-reader"
 import { androidGit } from "./git-android"
 import { gitSources, verifyGitSources } from "./git-sources"
 import { apk, dirs, ensure, platform, run, sha, signer, staging, tools, work } from "./tools"
@@ -55,6 +56,8 @@ async function runtime() {
   // PackageManager installs ELF executables from lib/<abi>/lib*.so to nativeLibraryDir.
   copyFileSync(binary, join(libs, "libbun.so"))
   copyFileSync(await ripgrep(), join(libs, "librg.so"))
+  const reader = buildPublicReader()
+  copyFileSync(reader.binary, join(libs, publicReaderLibrary))
   for (const file of await androidGit()) {
     copyFileSync(file.path, join(file.name.endsWith(".so") ? libs : notices, file.name))
   }
@@ -67,6 +70,7 @@ async function runtime() {
   )
   const files = {
     "Bun.md": license,
+    [publicReaderNotice]: reader.notice,
     "Rune.txt": "upstream/rune/LICENSE",
     "OpenCode.txt": "upstream/opencode/LICENSE",
     "Desktop.txt": "upstream/opencode/packages/desktop/LICENSE",

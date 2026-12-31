@@ -3,16 +3,19 @@
 //! only from an explicit user navigation, on a bounded worker, and display the
 //! returned document as inert offline content. Never navigate its text as HTML.
 //!
-//! Integration gates (not yet implemented or device-tested): keep this transport
-//! isolated from Cargo feature unification enabling ureq gzip, brotli, or cookies.
-//! Automatic decoding can remove Content-Encoding before our header check; do
-//! not enable it. Do not route ureq DEBUG/TRACE logs (URL path, IP, redirect
-//! Location) to app/shared logs, or log ReaderPage Debug/text. Address-class
-//! filtering is not an absolute VPN/routing/OS network sandbox; public-class
-//! IPs can be routed privately by the environment. The standalone host tests
-//! are in-memory only: actual system DNS, live TLS/network and Android UI/device
-//! behavior have not been verified. No public reader UI is exposed.
+//! Integration gates: keep the transport executable separate from Desktop's
+//! Cargo graph. The build's exact ureq feature check forbids gzip, brotli and
+//! cookies (automatic decoding can remove Content-Encoding before our check).
+//! Do not route ureq DEBUG/TRACE logs (URL path, IP, redirect Location) to
+//! shared logs, or log page text. Address-class filtering is not an absolute
+//! VPN/routing/OS network sandbox: public-class IPs can be routed privately.
+//! Standalone host fixtures are in-memory only; they do not prove actual system
+//! DNS, live TLS/network, Android executable or Activity behavior. The broker
+//! crate itself registers no UI, tool, JNI entry or automatic navigation.
 #![forbid(unsafe_code)]
+
+mod protocol;
+pub use protocol::serve_explicit;
 
 use std::{
     fmt, io,
@@ -338,11 +341,20 @@ fn error(e: Error) -> ReaderError {
 /// Bounded text only. It cannot carry active markup or an automatic navigation.
 /// The plain text is untrusted: use as plain text, or the escaped offline
 /// document below. Do not feed text or URLs from it to an agent or browser.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct ReaderPage {
     text: String,
     truncated: bool,
 }
+// A result may be observed in debug output by a future bridge. Never expose
+// public webpage text (which can still contain personal or sensitive content).
+impl fmt::Debug for ReaderPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReaderPage").field("bytes", &self.text.len())
+            .field("truncated", &self.truncated).finish()
+    }
+}
+
 impl ReaderPage {
     pub fn text(&self) -> &str {
         &self.text

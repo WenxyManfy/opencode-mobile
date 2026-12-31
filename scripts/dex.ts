@@ -4,6 +4,8 @@ import { dirs, run, ensure, work, platform, compiler, d8, kotlin } from "./tools
 import { android, root } from "./native"
 import { service } from "./bundle"
 import { wirePreviewOpen } from "./web-preview"
+import { wirePublicReaderOpen } from "./public-reader"
+import { wireProjectZipOpen } from "./project-export-saf"
 
 // The launch view runs before the native renderer. Compile the same eight outlines directly
 // from the pinned Desktop sources; reject new SVG commands until we can draw them correctly.
@@ -133,7 +135,7 @@ function androidSources() {
     readFileSync(join(nativeDocument, "document.rs"), "utf8"),
     readFileSync(join(nativeDocument, "document_file.rs"), "utf8"),
   )
-  writeFileSync(view, wirePreviewOpen(preserveHiddenKeyboard(guarded)))
+  writeFileSync(view, wireProjectZipOpen(wirePublicReaderOpen(wirePreviewOpen(preserveHiddenKeyboard(guarded)))))
   writeFileSync(join(sources, "WordmarkPaths.kt"), wordmark())
   const digest = new Bun.CryptoHasher("sha256").update(readFileSync(service)).digest("hex")
   writeFileSync(
