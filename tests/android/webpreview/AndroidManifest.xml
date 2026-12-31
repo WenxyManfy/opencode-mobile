@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.ocmobile.webpreviewcheck" android:versionCode="1" android:versionName="component-test">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <!-- The test APK deliberately has NO uses-permission entries, including INTERNET.
+         Both activities belong to this disposable, self-instrumented package only. -->
+    <instrumentation android:name="dev.ocmobile.webpreviewcheck.PreviewCheck"
+        android:targetPackage="dev.ocmobile.webpreviewcheck" android:functionalTest="true"
+        android:handleProfiling="false" />
+    <application android:label="Offline preview QA" android:testOnly="true"
+        android:allowBackup="false" android:usesCleartextTraffic="false"
+        android:hardwareAccelerated="false" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <activity android:name="dev.ocmobile.webpreviewcheck.PreviewHostActivity"
+            android:exported="false" android:excludeFromRecents="true"
+            android:hardwareAccelerated="false" />
+        <!-- Compile the exact production Activity source, not a mock. Only this test
+             component uses software compositing and the instrumentation's own process. -->
+        <activity android:name="dev.ocmobile.app.preview.WebPreviewActivity"
+            android:exported="false" android:hardwareAccelerated="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection" />
+    </application>
+</manifest>

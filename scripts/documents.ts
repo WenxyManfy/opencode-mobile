@@ -2,6 +2,10 @@
 // Keep the Desktop menus, jobs and success/error handling. Only adapt the platform I/O boundaries.
 type Adapt = (path: string, change: (source: string) => string) => void
 
+/** Android portable session JSON must fit the same limit on export and restore. */
+const portableJsonMiB = 32
+const portableJsonBytes = `${portableJsonMiB} * 1024 * 1024`
+
 export function documents(adapt: Adapt) {
   // Use the built-in OpenCode directory browser for the local server too.
   adapt("features/projects/src/remote_picker/mod.rs", (src) =>
@@ -96,8 +100,14 @@ pub type FileDialogDone = Box<dyn FnOnce(&mut dyn ProjectsHost, Result<Option<se
 pub type FileDialogDone =`,
       ),
   )
-  adapt("apps/desktop/src/workspace/projects.rs", (src) =>
-    src
+  adapt("apps/desktop/src/workspace/projects.rs", (src) => {
+    for (const before of [
+      "    fn before_open_project_dialog(&mut self) -> bool {",
+      "    tx.open_file(options, move |s: &mut App, result, tx| {",
+    ]) {
+      if (src.split(before).length !== 2) throw Error(`Review Desktop portable JSON picker: ${before}`)
+    }
+    return src
       .replace(
         "    fn before_open_project_dialog(&mut self) -> bool {",
         `    #[cfg(target_os = "android")]
@@ -117,11 +127,11 @@ $&`,
         };
         let deliver = s.deliverer();
         crate::plugin_host::tasks::run_foreground(move || {
-            const LIMIT: u64 = 32 * 1024 * 1024;
+            const LIMIT: u64 = ${portableJsonBytes};
             let mut bytes = Vec::new();
             let parsed = handle.reader().and_then(|r| r.take(LIMIT + 1).read_to_end(&mut bytes))
                 .map_err(|e| e.to_string()).and_then(|n| {
-                    if n as u64 > LIMIT { return Err("JSON > 32 MiB".to_owned()); }
+                    if n as u64 > LIMIT { return Err("JSON > ${portableJsonMiB} MiB".to_owned()); }
                     serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string())
                 });
             deliver(Box::new(move |s: &mut App, tx: &mut Tx| on_done(s, parsed, tx)));
@@ -129,8 +139,8 @@ $&`,
     });
     #[cfg(not(target_os = "android"))]
 $&`,
-      ),
-  )
+      )
+  })
   adapt("features/projects/src/import.rs", (src) => {
     // 2.7.0 split the native-only Path import from PathBuf. Keep the event and
     // effect payloads aligned with the SAF picker without dropping the host path.
@@ -186,8 +196,33 @@ pub type SaveFileDone =`,
         tx.save_file(options,`,
     ),
   )
-  adapt("features/session-menu/src/export.rs", (src) =>
-    src
+  adapt("features/session-menu/src/export.rs", (src) => {
+    const save = `#[cfg(not(target_arch = "wasm32"))]
+fn save(host: &mut dyn SessionMenuHost, tx: &mut Tx, target: ExportTarget, name: String, text: String, format: ExportFormat) {`
+    for (const before of [
+      save,
+      "let saved_name = path",
+      "let result = std::fs::write(&path, text);",
+      'Err(e) => failed(h, &job, format!("{}: {e}", path.display())),',
+    ]) {
+      if (src.split(before).length !== 2) throw Error(`Review Desktop portable JSON export: ${before}`)
+    }
+    return src
+      .replace(
+        save,
+        `$&
+    // A JSON file larger than the Android importer limit is not a portable backup.
+    // Check UTF-8 bytes before offering the SAF destination; Markdown is for reading.
+    #[cfg(target_os = "android")]
+    if format == ExportFormat::Json && text.len() > ${portableJsonBytes} {
+        let reason = if opencode_i18n::locale().id() == "ru" {
+            "JSON превышает ${portableJsonMiB} МиБ и не может быть импортирован на Android. Файл не создан. Markdown предназначен только для чтения."
+        } else {
+            "JSON exceeds ${portableJsonMiB} MiB and cannot be imported on Android. No file was created. Markdown is for reading only."
+        };
+        return failed(host, &target, reason.to_owned());
+    }`,
+      )
       .replace(
         "let saved_name = path",
         `#[cfg(target_os = "android")]
@@ -208,8 +243,8 @@ pub type SaveFileDone =`,
                         Err(e) => failed(h, &job, format!("{saved_name}: {e}")),
                         #[cfg(not(target_os = "android"))]
                         $&`,
-      ),
-  )
+      )
+  })
 
   // Tool results, attachments and images share the same stream writer and error reporter.
   adapt(

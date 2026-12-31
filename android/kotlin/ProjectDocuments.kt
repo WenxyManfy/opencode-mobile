@@ -42,6 +42,37 @@ class ProjectDocuments : DocumentsProvider() {
     private fun valid(name: String) = name.isNotEmpty() && name != "." && name != ".." &&
         '/' !in name && '\u0000' !in name && name.toByteArray().let { it.size <= 255 && it.decodeToString() == name }
 
+    // Generated collision names must obey the same filesystem byte limit as
+    // the requested name. Truncate only the stem and only at a Unicode code
+    // point boundary; keep the extension (if any) and the entire suffix.
+    private fun uniqueName(displayName: String, directory: Boolean, attempt: Int): String? {
+        if (!valid(displayName) || attempt !in 0..999) return null
+        if (attempt == 0) return displayName
+        val dot = if (directory) -1 else displayName.lastIndexOf('.')
+        val split = if (dot > 0) dot else displayName.length
+        val extension = displayName.substring(split)
+        val suffix = " ($attempt)"
+        val budget = 255 - extension.toByteArray(Charsets.UTF_8).size - suffix.toByteArray(Charsets.UTF_8).size
+        var end = 0
+        var bytes = 0
+        while (end < split) {
+            val codePoint = displayName.codePointAt(end)
+            val width = when {
+                codePoint <= 0x7f -> 1
+                codePoint <= 0x7ff -> 2
+                codePoint <= 0xffff -> 3
+                else -> 4
+            }
+            if (bytes + width > budget) break
+            bytes += width
+            end += Character.charCount(codePoint)
+        }
+        // Never discard the entire stem or silently shorten an extension. A
+        // collision at this limit is a clear failure rather than a replacement.
+        if (end == 0) return null
+        return (displayName.substring(0, end) + suffix + extension).takeIf(::valid)
+    }
+
     private fun isRoot(id: String) = id == root || id == legacy
     private fun protectedFolder(id: String) = isRoot(id) || id == "$root/Workspace"
 
@@ -198,11 +229,10 @@ class ProjectDocuments : DocumentsProvider() {
     override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
         if (!valid(displayName)) missing()
         val dir = mimeType == Document.MIME_TYPE_DIR
-        val dot = if (dir) -1 else displayName.lastIndexOf('.')
-        val split = if (dot > 0) dot else displayName.length
         return directory(parts(parentDocumentId)) { parent, _ ->
             for (i in 0..999) {
-                val name = if (i == 0) displayName else displayName.substring(0, split) + " ($i)" + displayName.substring(split)
+                val name = uniqueName(displayName, dir, i)
+                    ?: throw FileNotFoundException("Cannot create a unique project document name within 255 UTF-8 bytes")
                 val id = "$parentDocumentId/$name"
                 if (id.length > 4096) missing()
                 if (!dir && protectedFolder(id)) continue
