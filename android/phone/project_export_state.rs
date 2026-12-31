@@ -104,10 +104,45 @@ impl ZipExportState {
         { self.invalidate(); true } else { false }
     }
 
+    /// Consume the exact finished preview on the tracked app thread. The
+    /// external Activity only invalidates the atomic lease; this state change
+    /// is what makes a retained picker render its enabled Prepare button again.
+    pub fn can_settle_preview(&self, ticket: &ZipTicket) -> bool {
+        self.published.as_ref().is_some_and(|p| p.same(ticket) && !p.in_flight())
+    }
+
+    pub fn settle_preview(&mut self, ticket: &ZipTicket) -> bool {
+        if self.can_settle_preview(ticket) {
+            self.published = None;
+            true
+        } else { false }
+    }
+
+    /// Fallback for an already released lease if a wake was missed while the
+    /// window was suspended. Never clear a running or newly published preview.
+    /// Read-only gate: a tracked mutable Slot borrow itself increments the
+    /// version, so unchanged polls must not enter the mutable path.
+    pub fn needs_reconcile(&self, current: Option<&ZipTarget>) -> bool {
+        self.published.as_ref().is_some_and(|p| !p.in_flight()) ||
+            self.pending.as_ref().or(self.published.as_ref())
+                .is_some_and(|ticket| current != Some(ticket.target()))
+    }
+
+    pub fn reconcile_released(&mut self) -> bool {
+        if self.published.as_ref().is_some_and(|p| !p.in_flight()) {
+            self.published = None;
+            true
+        } else { false }
+    }
+
     /// The live target must still match. An old callback cannot clear the current
     /// preparation, publish a preview or trigger a destination picker.
+    pub fn has_pending_ticket(&self, ticket: &ZipTicket) -> bool {
+        self.pending.as_ref().is_some_and(|pending| pending.same(ticket))
+    }
+
     pub fn complete(&mut self, ticket: &ZipTicket, current: Option<&ZipTarget>, error: Option<&'static str>) -> bool {
-        if !self.pending.as_ref().is_some_and(|pending| pending.same(ticket)) { return false; }
+        if !self.has_pending_ticket(ticket) { return false; }
         self.pending = None;
         if current != Some(ticket.target()) || !ticket.is_current() {
             ticket.finish();

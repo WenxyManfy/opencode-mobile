@@ -868,16 +868,16 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
   patch("features/review/src/lib.rs", [
     ["pub trait ReviewHost: opencode_kernel::AppEnv {", "$&\n    fn narrow_review(&self) -> bool;\n    fn android_git_writable(&self) -> bool { false }\n    fn android_stage_target_active(&self, _sid: &str) -> bool { false }"],
     ["pub mod mobile;", `$&\npub mod android_git {\n${view("git")}\n}`],
-    ["pub struct ReviewPane {", "$&\n    pub git_init: android_git::State,\n    pub git_history: android_git::History,\n    pub git_commit: android_git::CommitUi,\n    pub git_stage: android_git::StageUi,"],
-    ["sessions: HashMap::new(), empty_diffs:", "git_init: android_git::State::Ready, git_history: android_git::History::default(), git_commit: android_git::CommitUi::default(), git_stage: android_git::StageUi::default(), $&"],
-    ["pub enum ReviewJob {", "$&\n    CreateGit { session_id: String, base: String, dir: String },\n    ReadGitHistory { session_id: String, base: String, dir: String, generation: u64 },\n    PreviewGitCommit { session_id: String, base: String, dir: String, generation: u64 },\n    CommitStaged { session_id: String, base: String, dir: String, generation: u64, request: android_git::CommitRequest },\n    ListGitUnstage { session_id: String, base: String, dir: String, generation: u64 },\n    PreviewGitStage { session_id: String, base: String, dir: String, generation: u64, selection: android_git::StageSelection },\n    StageTrackedFiles { session_id: String, base: String, dir: String, generation: u64, request: android_git::StagePreview },"],
+    ["pub struct ReviewPane {", "$&\n    pub git_init: android_git::State,\n    pub git_history: android_git::History,\n    pub git_commit: android_git::CommitUi,\n    pub git_stage: android_git::StageUi,\n    pub git_branch: android_git::BranchUi,"],
+    ["sessions: HashMap::new(), empty_diffs:", "git_init: android_git::State::Ready, git_history: android_git::History::default(), git_commit: android_git::CommitUi::default(), git_stage: android_git::StageUi::default(), git_branch: android_git::BranchUi::default(), $&"],
+    ["pub enum ReviewJob {", "$&\n    CreateGit { session_id: String, base: String, dir: String },\n    ReadGitHistory { session_id: String, base: String, dir: String, generation: u64 },\n    PreviewGitCommit { session_id: String, base: String, dir: String, generation: u64 },\n    CommitStaged { session_id: String, base: String, dir: String, generation: u64, request: android_git::CommitRequest },\n    ListGitUnstage { session_id: String, base: String, dir: String, generation: u64 },\n    PreviewGitStage { session_id: String, base: String, dir: String, generation: u64, selection: android_git::StageSelection },\n    StageTrackedFiles { session_id: String, base: String, dir: String, generation: u64, request: android_git::StagePreview },\n    ReadGitBranchBase { session_id: String, base: String, dir: String, generation: u64 },\n    PreviewGitBranch { session_id: String, base: String, dir: String, generation: u64, selection: android_git::BranchSelection },\n    CreateLocalGitBranch { session_id: String, base: String, dir: String, generation: u64, request: android_git::BranchPreview },"],
     [
       "pub enum ReviewReply {",
-      "$&\n    CreatedGit { session_id: String, base: String, dir: String, result: Option<Result<(), WireError>> },\n    GitHistory { session_id: String, base: String, dir: String, generation: u64, result: Result<Vec<android_git::Commit>, android_git::HistoryError> },\n    GitCommitPreview { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::CommitPreview, android_git::CommitError> },\n    GitCommitted { session_id: String, base: String, dir: String, generation: u64, result: Result<String, android_git::CommitError> },\n    GitUnstageCandidates { session_id: String, base: String, dir: String, generation: u64, result: Result<Vec<String>, android_git::StageError> },\n    GitStagePreview { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::StagePreview, android_git::StageError> },\n    GitStaged { session_id: String, base: String, dir: String, generation: u64, result: Result<usize, android_git::StageError> },",
+      "$&\n    CreatedGit { session_id: String, base: String, dir: String, result: Option<Result<(), WireError>> },\n    GitHistory { session_id: String, base: String, dir: String, generation: u64, result: Result<Vec<android_git::Commit>, android_git::HistoryError> },\n    GitCommitPreview { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::CommitPreview, android_git::CommitError> },\n    GitCommitted { session_id: String, base: String, dir: String, generation: u64, result: Result<String, android_git::CommitError> },\n    GitUnstageCandidates { session_id: String, base: String, dir: String, generation: u64, result: Result<Vec<String>, android_git::StageError> },\n    GitStagePreview { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::StagePreview, android_git::StageError> },\n    GitStaged { session_id: String, base: String, dir: String, generation: u64, result: Result<usize, android_git::StageError> },\n    GitBranchBase { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::BranchBase, android_git::BranchError> },\n    GitBranchPreview { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::BranchPreview, android_git::BranchError> },\n    GitBranchCreated { session_id: String, base: String, dir: String, generation: u64, result: Result<android_git::BranchPreview, android_git::BranchError> },",
     ],
     [
       "Self::FolderLoaded { session_id, server_base, path, mode, generation, result } => f",
-      'Self::CreatedGit { .. } => f.write_str("CreatedGit"),\n            Self::GitHistory { .. } => f.write_str("GitHistory"),\n            Self::GitCommitPreview { .. } => f.write_str("GitCommitPreview"),\n            Self::GitCommitted { .. } => f.write_str("GitCommitted"),\n            Self::GitUnstageCandidates { .. } => f.write_str("GitUnstageCandidates"),\n            Self::GitStagePreview { .. } => f.write_str("GitStagePreview"),\n            Self::GitStaged { .. } => f.write_str("GitStaged"),\n            $&',
+      'Self::CreatedGit { .. } => f.write_str("CreatedGit"),\n            Self::GitHistory { .. } => f.write_str("GitHistory"),\n            Self::GitCommitPreview { .. } => f.write_str("GitCommitPreview"),\n            Self::GitCommitted { .. } => f.write_str("GitCommitted"),\n            Self::GitUnstageCandidates { .. } => f.write_str("GitUnstageCandidates"),\n            Self::GitStagePreview { .. } => f.write_str("GitStagePreview"),\n            Self::GitStaged { .. } => f.write_str("GitStaged"),\n            Self::GitBranchBase { .. } => f.write_str("GitBranchBase"),\n            Self::GitBranchPreview { .. } => f.write_str("GitBranchPreview"),\n            Self::GitBranchCreated { .. } => f.write_str("GitBranchCreated"),\n            $&',
     ],
   ])
   patch("features/review/src/engine.rs", [
@@ -912,6 +912,18 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
         ReviewJob::StageTrackedFiles { session_id, base, dir, generation, request } => {
             let result = crate::android_git::write_stage(server, &base, &dir, &request);
             ReviewReply::GitStaged { session_id, base, dir, generation, result }
+        }
+        ReviewJob::ReadGitBranchBase { session_id, base, dir, generation } => {
+            let result = crate::android_git::read_branch_base(server, &base, &dir);
+            ReviewReply::GitBranchBase { session_id, base, dir, generation, result }
+        }
+        ReviewJob::PreviewGitBranch { session_id, base, dir, generation, selection } => {
+            let result = crate::android_git::read_branch_preview(server, &base, &dir, &selection);
+            ReviewReply::GitBranchPreview { session_id, base, dir, generation, result }
+        }
+        ReviewJob::CreateLocalGitBranch { session_id, base, dir, generation, request } => {
+            let result = crate::android_git::write_branch(server, &base, &dir, &request);
+            ReviewReply::GitBranchCreated { session_id, base, dir, generation, result }
         }`,
     ],
     [
@@ -937,6 +949,15 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
         }
         ReviewReply::GitStaged { session_id, base, dir, generation, result } => {
             crate::android_git::stage_completed(host, &session_id, &base, &dir, generation, result, tx);
+        }
+        ReviewReply::GitBranchBase { session_id, base, dir, generation, result } => {
+            crate::android_git::branch_base_completed(host, &session_id, &base, &dir, generation, result, tx);
+        }
+        ReviewReply::GitBranchPreview { session_id, base, dir, generation, result } => {
+            crate::android_git::branch_preview_completed(host, &session_id, &base, &dir, generation, result, tx);
+        }
+        ReviewReply::GitBranchCreated { session_id, base, dir, generation, result } => {
+            crate::android_git::branch_completed(host, &session_id, &base, &dir, generation, result, tx);
         }`,
     ],
   ])
@@ -945,7 +966,11 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
     // History is its own bounded view; avoid building the virtual diff list (and its diff-only controls) while it is open.
     [
       "let (adds, dels) = sr.totals();",
-      `if let Some(stage) = crate::android_git::stage_panel(s, p, id)
+      `if let Some(branch) = crate::android_git::branch_panel(s, p, id)
+        && let Some(back) = crate::android_git::branch_button(s, p, id) {
+        return view_frame(p, col().w_full().child(back), branch);
+    }
+    if let Some(stage) = crate::android_git::stage_panel(s, p, id)
         && let Some(back) = crate::android_git::stage_button(s, p, id) {
         return view_frame(p, col().w_full().child(back), stage);
     }
@@ -971,6 +996,9 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
         }
         if let Some(commit_button) = crate::android_git::commit_button(s, p, id) {
             controls = controls.child(commit_button);
+        }
+        if let Some(branch_button) = crate::android_git::branch_button(s, p, id) {
+            controls = controls.child(branch_button);
         }
         view_frame(p, controls, body)
     } else {
@@ -1031,7 +1059,7 @@ pub(crate) fn reveal_file(sr: &SessionReview, path: &str, wrap: bool, tx: &mut T
   patch("apps/desktop/src/plugin_host/native/diff/versions.rs", [
     [
       /(pub\(crate\) fn (?:narrow|view)_version_impl\(app: &App, session: &str\) -> u64 \{\s*let mut h = std::hash::DefaultHasher::new\(\);)/g,
-      "$&\n    app.kernel.slots.get(&crate::review::REVIEW).git_init.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_history.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_commit.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_stage.hash(&mut h);",
+      "$&\n    app.kernel.slots.get(&crate::review::REVIEW).git_init.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_history.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_commit.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_stage.hash(&mut h);\n    app.kernel.slots.get(&crate::review::REVIEW).git_branch.hash(&mut h);",
     ],
   ])
   patch("features/plugin-boot/src/later.rs", [

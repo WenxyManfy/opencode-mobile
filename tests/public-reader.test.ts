@@ -143,7 +143,10 @@ test("actual reader Activity is inert, ephemeral, and launches only the fixed ow
     'builder.redirectError(File("/dev/null"))', "PublicReaderWorker.shared.start(typed",
     "WeakReference(this)", "token != generation", "running?.cancel()",
     "setTextIsSelectable(false)", "autoLinkMask = 0", "linksClickable = false", "movementMethod = null",
-    "result.text = reply.text", "override fun onStop()", "override fun onDestroy()", 'address.setText("")',
+    'result.text = page?.reply?.text ?: ""', "override fun onStop()", "override fun onDestroy()", 'address.setText("")',
+    "history.started(token, typed)", "history.completed(token, reply)", "history.cancelPending()", "history.clear()",
+    "setOnClickListener { pageBack() }", "setOnClickListener { fillCandidate(page, candidate) }",
+    "text = candidate", "address.setText(exact)", "history.back() ?: return", "renderPage(history.current)",
     "dest.subSequence(dstart, dend)", "if (rejectedLarge)", "setOnClickListener { startRead() }",
   ]) expect(src).toContain(marker)
   for (const forbidden of [
@@ -155,6 +158,14 @@ test("actual reader Activity is inert, ephemeral, and launches only the fixed ow
   expect(src.match(/root\.requestApplyInsets\(\)/g)).toHaveLength(2)
   const startup = src.slice(src.indexOf("override fun onCreate"), src.indexOf("private fun startRead"))
   expect(startup.match(/startRead\(\)/g)).toHaveLength(1)
+  const fill = src.slice(src.indexOf("private fun fillCandidate"), src.indexOf("private fun renderPage"))
+  const back = src.slice(src.indexOf("private fun pageBack"), src.indexOf("private fun startRead"))
+  expect(fill).toContain("history.choose(page, candidate) ?: return")
+  expect(fill).toContain("address.setText(exact)")
+  expect(back).toContain("renderPage(page)")
+  for (const action of [fill, back]) {
+    expect(action).not.toMatch(/startRead\(|PublicReaderWorker|startPackagedReader|ProcessBuilder|startActivity|openUrl/)
+  }
 })
 
 test("actual Kotlin Activity compiles against SDK and protocol/worker survives synthetic failure, cancel and timeout", () => {
@@ -171,6 +182,6 @@ test("actual Kotlin Activity compiles against SDK and protocol/worker survives s
       join(root, "tests/android/PublicReaderHarness.kt"), "-d", jar,
     ])
     expect(run(["java", "-Xmx256m", "-cp", [jar, stdlib].join(process.platform === "win32" ? ";" : ":"), "dev.ocmobile.app.preview.PublicReaderHarnessKt"]))
-      .toContain("8 reader wire/worker scenarios passed")
+      .toContain("10 reader wire/worker/history scenarios passed")
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }) }
 }, 30000)

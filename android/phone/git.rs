@@ -84,7 +84,7 @@ pub(super) fn completed(host: &mut dyn ReviewHost, sid: &str, base: String, dir:
 
 // Android-local commit history. The data reader is kept separate from Rune so
 // the same command/path logic can be exercised on a disposable host repository.
-pub use history_reader::{Commit, CommitError, CommitPreview, CommitRequest, HistoryError, StageError, StageOperation, StagePreview, StageSelection};
+pub use history_reader::{BranchBase, BranchError, BranchPreview, BranchSelection, Commit, CommitError, CommitPreview, CommitRequest, HistoryError, StageError, StageOperation, StagePreview, StageSelection};
 mod history_reader {
     use std::{ffi::OsStr, io::Read, path::{Path, PathBuf}, process::{Command, ExitStatus, Stdio}, time::{Duration, Instant}};
 
@@ -1246,6 +1246,301 @@ mod history_reader {
         lock.finish(result)
     }
 
+
+    // A branch creation is deliberately only a new local direct ref at the
+    // reviewed current commit. It never checks out, stages, writes an object,
+    // modifies tracking config, or changes the existing branch.
+    #[derive(Debug, Clone, Hash, Eq, PartialEq)]
+    pub enum BranchError { Guard(CommitError), InvalidName, Exists, Stale, Uncertain, LockCleanupUncertain }
+    impl From<CommitError> for BranchError { fn from(error:CommitError)->Self { Self::Guard(error) } }
+    impl From<HistoryError> for BranchError { fn from(error:HistoryError)->Self { Self::Guard(error.into()) } }
+    impl From<StageError> for BranchError {
+        fn from(error:StageError)->Self { match error {
+            StageError::Guard(error)=>Self::Guard(error), StageError::Stale=>Self::Stale,
+            StageError::TooLarge=>Self::Guard(CommitError::TooLarge),
+            _=>Self::Guard(CommitError::Unsupported),
+        } }
+    }
+    #[derive(Clone, Hash, Eq, PartialEq)]
+    pub struct BranchBase { pub branch:String, pub parent:String, repo_id:FileIdentity, tree_id:FileIdentity, config_id:FileIdentity, config_oid:String }
+    #[derive(Clone, Hash, Eq, PartialEq)]
+    pub struct BranchSelection { pub origin:BranchBase, pub name:String }
+    #[derive(Clone, Hash, Eq, PartialEq)]
+    pub struct BranchPreview { pub origin:BranchBase, pub target:String }
+    impl std::fmt::Debug for BranchBase {
+        fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("BranchBase(<private>)") }
+    }
+    impl std::fmt::Debug for BranchSelection {
+        fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("BranchSelection(<private>)") }
+    }
+    impl std::fmt::Debug for BranchPreview {
+        fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("BranchPreview(<private>)") }
+    }
+    // A deliberately portable name subset: clear display, no rev syntax,
+    // options, traversal, reserved Windows names, or confusing "refs/" form.
+    // Git's own full-ref check still runs in the worker.
+    pub fn valid_branch_name(name:&str)->bool {
+        if name.is_empty() || name.len()>80 || name.contains("..") || name.eq_ignore_ascii_case("HEAD") { return false; }
+        let mut parts=name.split('/');
+        if parts.next().is_none_or(|first| first.eq_ignore_ascii_case("refs")||first.eq_ignore_ascii_case("HEAD")) { return false; }
+        let mut count=0;
+        for part in name.split('/') {
+            count+=1;
+            if count>6 || !part.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) || part.ends_with('.') ||
+                !part.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')) { return false; }
+            let lower=part.to_ascii_lowercase();
+            let stem=lower.split('.').next().unwrap_or_default();
+            if lower.ends_with(".lock") || matches!(stem,"con"|"prn"|"aux"|"nul") ||
+                (stem.len()==4 && (stem.starts_with("com")||stem.starts_with("lpt")) && stem.as_bytes()[3].is_ascii_digit()) { return false; }
+        }
+        true
+    }
+    fn checked_branch_target(git:&Path,repo:&CommitRepo,name:&str,deadline:Instant)->Result<String,BranchError>{
+        if !valid_branch_name(name) { return Err(BranchError::InvalidName); }
+        let target=format!("refs/heads/{name}");
+        repo.run(git,&["check-ref-format",&target],None,deadline).map_err(|_| BranchError::InvalidName)?;
+        Ok(target)
+    }
+    fn branch_snapshot(repo:&CommitRepo,git:&Path,deadline:Instant)->Result<BranchBase,BranchError>{
+        let repo_id=path_identity(&repo.meta,true)?;
+        let tree_id=path_identity(&repo.tree,true)?;
+        let config_path=repo.meta.join("config");
+        let config_id=path_identity(&config_path,false)?;
+        let config=small_text(&config_path)?.ok_or(CommitError::Unsupported)?;
+        // Refuse includes, noncanonical local identity, hooks/signing and
+        // unsupported settings using the same ordinary-repo policy as commit.
+        repo.identity(git,deadline)?;
+        let (branch,parent)=repo.stage_branch(git,deadline)?;
+        let config_oid=repo.raw_hash(git,config.as_bytes(),false,deadline)?;
+        if path_identity(&repo.meta,true)?!=repo_id || path_identity(&repo.tree,true)?!=tree_id ||
+            path_identity(&config_path,false)?!=config_id || small_text(&config_path)?.as_ref()!=Some(&config) ||
+            repo.stage_branch(git,deadline)?!=(branch.clone(),parent.clone()) { return Err(BranchError::Stale); }
+        Ok(BranchBase {branch,parent,repo_id,tree_id,config_id,config_oid})
+    }
+    fn branch_conflicts(left:&str,right:&str)->bool {
+        let left=left.to_ascii_lowercase();let right=right.to_ascii_lowercase();
+        left==right || left.starts_with(&format!("{right}/")) || right.starts_with(&format!("{left}/"))
+    }
+    // Examine the files-backed local ref namespace, including dangling
+    // symbolic refs that Git may omit from enumeration, and packed refs.
+    // Never open a loose ref here, follow a link, or consult remote refs.
+    fn branch_absent(repo:&CommitRepo,target:&str,own_target_lock:Option<&Path>,deadline:Instant)->Result<(),BranchError>{
+        // Also refuse an orphaned target reflog: creating a ref must not
+        // append to any existing log, even if its old ref was removed.
+        // This is a bounded metadata-only walk of both local namespaces.
+        let mut count=0usize;
+        for namespace in ["refs/heads","logs/refs/heads"]{
+            let mut heads=repo.meta.clone();
+            let mut present=true;
+            for part in namespace.split('/'){
+                heads.push(part);
+                match metadata(&heads)?{
+                    None=>{present=false;break;}
+                    Some(m) if m.is_dir()&&heads.canonicalize().ok().as_ref()==Some(&heads)=>{},
+                    _=>return Err(CommitError::Outside.into()),
+                }
+            }
+            if !present{continue;}
+            let mut pending=vec![(heads,"refs/heads".to_owned(),0usize)];
+            let target_lower=target.to_ascii_lowercase();
+            while let Some((dir,name,depth))=pending.pop(){
+                if depth>16 || Instant::now()>=deadline{return Err(CommitError::TooLarge.into());}
+                for entry in std::fs::read_dir(&dir).map_err(|_|CommitError::Outside)?{
+                    count+=1;if count>10_000 || Instant::now()>=deadline{return Err(CommitError::TooLarge.into());}
+                    let entry=entry.map_err(|_|CommitError::Outside)?;
+                    let component=entry.file_name();
+                    let component=component.to_str().ok_or(CommitError::Unsupported)?;
+                    let reference=format!("{name}/{component}");
+                    let path=entry.path();
+                    let m=metadata(&path)?.ok_or(CommitError::Stale)?;
+                    if m.is_dir(){
+                        let lower=reference.to_ascii_lowercase();
+                        // A branch or reflog cannot replace a directory, and
+                        // don't create alternate-case ancestors across platforms.
+                        if lower==target_lower || lower.starts_with(&format!("{target_lower}/")) ||
+                            (target_lower.starts_with(&format!("{lower}/")) && !target.starts_with(&format!("{reference}/"))) {return Err(BranchError::Exists);}
+                        if path.canonicalize().ok().as_ref()!=Some(&path){return Err(CommitError::Outside.into());}
+                        pending.push((path,reference,depth+1));
+                    }else if reference.to_ascii_lowercase().ends_with(".lock"){
+                        let locked=&reference[..reference.len()-5];
+                        if branch_conflicts(target,locked) && !(namespace=="refs/heads"&&locked==target&&own_target_lock==Some(path.as_path())){
+                            return Err(CommitError::Busy.into());
+                        }
+                    }else if branch_conflicts(target,&reference){return Err(BranchError::Exists);}
+                }
+            }
+        }
+        if let Some(packed)=small_text(&repo.meta.join("packed-refs"))?{
+            for line in packed.lines(){
+                if Instant::now()>=deadline{return Err(CommitError::Busy.into());}
+                if line.is_empty()||line.starts_with('#'){continue;}
+                if let Some(peeled)=line.strip_prefix('^'){if !oid(peeled){return Err(CommitError::Unsupported.into());}continue;}
+                let (hash,name)=line.split_once(' ').ok_or(CommitError::Unsupported)?;
+                if !oid(hash)||!name.starts_with("refs/")||name.chars().any(|c|c.is_control()||c.is_whitespace()){return Err(CommitError::Unsupported.into());}
+                if name.starts_with("refs/heads/")&&branch_conflicts(target,name){return Err(BranchError::Exists);}
+            }
+        }
+        if metadata(&repo.meta.join(target))?.is_some()||metadata(&repo.meta.join("logs").join(target))?.is_some(){return Err(BranchError::Exists);}
+        Ok(())
+    }
+
+    pub fn read_branch_base(git:&Path,home:&Path,dir:&Path)->Result<BranchBase,BranchError>{
+        let deadline=Instant::now()+Duration::from_secs(20);
+        branch_snapshot(&commit_repo(home,dir,deadline)?,git,deadline)
+    }
+    pub fn preview_branch(git:&Path,home:&Path,dir:&Path,selection:&BranchSelection)->Result<BranchPreview,BranchError>{
+        let deadline=Instant::now()+Duration::from_secs(25);
+        let repo=commit_repo(home,dir,deadline)?;
+        let target=checked_branch_target(git,&repo,&selection.name,deadline)?;
+        let base=branch_snapshot(&repo,git,deadline)?;
+        if base!=selection.origin{return Err(BranchError::Stale);}
+        branch_absent(&repo,&target,None,deadline)?;
+        if branch_snapshot(&repo,git,deadline)?!=base{return Err(BranchError::Stale);}
+        Ok(BranchPreview{origin:base,target})
+    }
+    #[derive(Clone,Copy,PartialEq,Eq)]
+    pub(super) enum BranchStep { BeforePrepare, SourcePrepared, Prepared }
+
+    #[derive(Clone,Copy,PartialEq,Eq)]
+    enum BranchTxnKind { SourceGuard, TargetCreate }
+    struct BranchTxn {
+        kind:BranchTxnKind,
+        child:std::process::Child,
+        input:Option<std::process::ChildStdin>,
+        receive:Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+        reader:Option<std::thread::JoinHandle<()>>,
+        prepared:bool, commit_sent:bool, commit_acked:bool,
+    }
+    impl BranchTxn {
+        fn start(repo:&CommitRepo,git:&Path,kind:BranchTxnKind)->Result<Self,BranchError>{
+            use std::sync::mpsc;
+            let git_dir=format!("--git-dir={}",git_path(&repo.meta)?);
+            let worktree=format!("--work-tree={}",git_path(&repo.tree)?);
+            let argv=[git_dir.as_str(),worktree.as_str(),"-c","core.hooksPath=/dev/null","-c","commit.gpgsign=false","-c","gc.auto=0","-c","maintenance.auto=false","update-ref","--no-deref","-m","OpenCode Mobile branch","--stdin","-z"];
+            let mut cmd=git_command(git,&repo.tree,&git_path(&repo.meta)?,&git_path(&repo.objects)?,&argv.iter().map(OsStr::new).collect::<Vec<_>>(),None)?;
+            let mut child=cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|CommitError::Unavailable)?;
+            let (Some(input),Some(mut output))=(child.stdin.take(),child.stdout.take())else{let _=child.kill();let _=child.wait();return Err(CommitError::Failed.into());};
+            let (send,receive)=mpsc::channel::<Vec<u8>>();
+            let reader=std::thread::spawn(move||{
+                for _ in 0..8{
+                    let mut line=Vec::new();
+                    loop{let mut b=[0u8;1];if output.read_exact(&mut b).is_err(){return;}if b[0]==b'\n'{break;}if line.len()>=128{return;}line.push(b[0]);}
+                    if send.send(line).is_err(){return;}
+                }
+            });
+            Ok(Self{kind,child,input:Some(input),receive:Some(receive),reader:Some(reader),prepared:false,commit_sent:false,commit_acked:false})
+        }
+        fn ack(&self,want:&[u8],timeout:Duration)->Result<(),BranchError>{
+            let line=self.receive.as_ref().ok_or(CommitError::Failed)?.recv_timeout(timeout).map_err(|_|CommitError::Busy)?;
+            if line.strip_suffix(b"\r").unwrap_or(&line)!=want{return Err(CommitError::Failed.into());}
+            Ok(())
+        }
+        fn prepare(&mut self,reference:&str,parent:&str,deadline:Instant)->Result<(),BranchError>{
+            use std::io::Write;
+            if self.prepared||self.commit_sent||Instant::now()>=deadline{return Err(CommitError::Busy.into());}
+            // A verify-only transaction MUST NOT be committed: Git 2.56
+            // creates a spurious HEAD reflog entry when a current branch
+            // verify is committed in the same transaction as creation.
+            let request=match self.kind{
+                BranchTxnKind::SourceGuard=>format!("start\0verify {reference}\0{parent}\0prepare\0"),
+                BranchTxnKind::TargetCreate=>format!("start\0create {reference}\0{parent}\0prepare\0"),
+            };
+            self.input.as_mut().ok_or(CommitError::Failed)?.write_all(request.as_bytes()).map_err(|_|CommitError::Failed)?;
+            self.ack(b"start: ok",deadline.saturating_duration_since(Instant::now()))?;
+            self.ack(b"prepare: ok",deadline.saturating_duration_since(Instant::now()))?;
+            self.prepared=true;Ok(())
+        }
+        fn running(&mut self)->bool{matches!(self.child.try_wait(),Ok(None))}
+        fn commit_target(&mut self,deadline:Instant)->Result<(),BranchError>{
+            use std::io::Write;
+            if self.kind!=BranchTxnKind::TargetCreate||!self.prepared||self.commit_sent||Instant::now()>=deadline{return Err(CommitError::Busy.into());}
+            self.commit_sent=true;
+            self.input.as_mut().ok_or(BranchError::Uncertain)?.write_all(b"commit\0").map_err(|_|BranchError::Uncertain)?;
+            self.ack(b"commit: ok",deadline.saturating_duration_since(Instant::now())).map_err(|_|BranchError::Uncertain)?;
+            self.commit_acked=true;Ok(())
+        }
+        fn finish(mut self)->bool{
+            use std::io::Write;
+            // Always abort the source guard, and any uncommitted target.
+            // Never manually unlink ref locks or restore a reflog.
+            let aborted=if !self.commit_sent{
+                self.input.as_mut().is_some_and(|pipe|pipe.write_all(b"abort\0").is_ok()) &&
+                    self.ack(b"abort: ok",Duration::from_secs(2)).is_ok()
+            }else{false};
+            drop(self.input.take());
+            let end=Instant::now()+Duration::from_secs(2);
+            let exited=loop{match self.child.try_wait(){Ok(Some(status))=>break status.success(),Ok(None) if Instant::now()<end=>std::thread::sleep(Duration::from_millis(20)),_=>{let _=self.child.kill();let _=self.child.wait();break false;}}};
+            drop(self.receive.take());if let Some(reader)=self.reader.take(){let _=reader.join();}
+            // If preparation failed, no commit was sent. The caller also
+            // checks actual leftover locks from failed preparation.
+            if self.commit_sent{self.commit_acked&&exited}else{!self.prepared||(aborted&&exited)}
+        }
+    }
+    fn source_branch_held(repo:&CommitRepo,origin:&BranchBase,head_lock:&Path,source_lock:&Path,ids:(FileIdentity,FileIdentity),deadline:Instant)->bool{
+        let expected=format!("ref: {}",origin.branch);
+        Instant::now()<deadline && path_identity(head_lock,false).ok()==Some(ids.0) && path_identity(source_lock,false).ok()==Some(ids.1) &&
+            small_text(&repo.meta.join("HEAD")).ok().flatten().is_some_and(|s|s.strip_suffix('\n')==Some(expected.as_str())) &&
+            direct_ref_matches(&repo.meta,&origin.branch,&origin.parent)
+    }
+    pub fn create_branch(git:&Path,home:&Path,dir:&Path,preview:&BranchPreview)->Result<BranchPreview,BranchError>{
+        create_branch_with(git,home,dir,preview,|_,_|Ok(()))
+    }
+    pub(super) fn create_branch_with(git:&Path,home:&Path,dir:&Path,preview:&BranchPreview,mut barrier:impl FnMut(BranchStep,&Path)->Result<(),BranchError>)->Result<BranchPreview,BranchError>{
+        let deadline=Instant::now()+Duration::from_secs(40);
+        let repo=commit_repo(home,dir,deadline)?;
+        let name=preview.target.strip_prefix("refs/heads/").ok_or(BranchError::InvalidName)?;
+        if checked_branch_target(git,&repo,name,deadline)?!=preview.target{return Err(BranchError::InvalidName);}
+        if branch_snapshot(&repo,git,deadline)?!=preview.origin{return Err(BranchError::Stale);}
+        branch_absent(&repo,&preview.target,None,deadline)?;
+        let head_lock=repo.meta.join("HEAD.lock");
+        let source_lock=repo.meta.join(format!("{}.lock",preview.origin.branch));
+        let target_lock=repo.meta.join(format!("{}.lock",preview.target));
+        let locks=[&head_lock,&source_lock,&target_lock];
+        for lock in locks{if metadata(lock)?.is_some(){return Err(CommitError::Busy.into());}}
+        barrier(BranchStep::BeforePrepare,&repo.meta)?;
+        // Two independent Git-owned prepared transactions, tested on Git
+        // 2.56.1: verify current ref/HEAD and ALWAYS abort that guard; commit
+        // only create(new absent ref) while the guard is still held. This
+        // avoids the verify+create transaction's unwanted HEAD reflog entry.
+        let mut source=BranchTxn::start(&repo,git,BranchTxnKind::SourceGuard)?;
+        let mut target=None::<BranchTxn>;
+        let mut source_ids=None;
+        let attempt=(||{
+            source.prepare(&preview.origin.branch,&preview.origin.parent,deadline)?;
+            let ids=(path_identity(&head_lock,false).map_err(|_|BranchError::Stale)?,path_identity(&source_lock,false).map_err(|_|BranchError::Stale)?);
+            source_ids=Some(ids);
+            if !source.running()||!source_branch_held(&repo,&preview.origin,&head_lock,&source_lock,ids,deadline){return Err(BranchError::Stale);}
+            branch_absent(&repo,&preview.target,None,deadline)?;
+            barrier(BranchStep::SourcePrepared,&repo.meta)?;
+            target=Some(BranchTxn::start(&repo,git,BranchTxnKind::TargetCreate)?);
+            let create=target.as_mut().ok_or(CommitError::Failed)?;
+            create.prepare(&preview.target,&preview.origin.parent,deadline)?;
+            let target_id=path_identity(&target_lock,false).map_err(|_|BranchError::Stale)?;
+            let held=||source_branch_held(&repo,&preview.origin,&head_lock,&source_lock,ids,deadline)&&path_identity(&target_lock,false).ok()==Some(target_id);
+            if !source.running()||!create.running()||!held(){return Err(BranchError::Stale);}
+            branch_absent(&repo,&preview.target,Some(&target_lock),deadline)?;
+            barrier(BranchStep::Prepared,&repo.meta)?;
+            let fresh=commit_repo(home,dir,deadline)?;
+            if fresh.meta!=repo.meta||branch_snapshot(&fresh,git,deadline)?!=preview.origin||!held(){return Err(BranchError::Stale);}
+            branch_absent(&fresh,&preview.target,Some(&target_lock),deadline)?;
+            if !source.running()||!create.running()||!held(){return Err(BranchError::Stale);}
+            create.commit_target(deadline)
+        })();
+        let commit_sent=target.as_ref().is_some_and(|t|t.commit_sent);
+        // Finish the target before releasing the source/HEAD guard. Read
+        // back the exact direct target while that guard is still prepared.
+        let target_clean=target.take().is_none_or(BranchTxn::finish);
+        let target_verified=commit_sent&&attempt.is_ok()&&target_clean&&source.running()&&
+            source_ids.is_some_and(|ids|source_branch_held(&repo,&preview.origin,&head_lock,&source_lock,ids,deadline))&&
+            direct_ref_matches(&repo.meta,&preview.target,&preview.origin.parent);
+        let source_clean=source.finish(); // only abort is possible for SourceGuard
+        if commit_sent&&!target_verified{return Err(BranchError::Uncertain);}
+        if !target_clean||!source_clean||locks.iter().any(|p|!matches!(metadata(p),Ok(None))){return Err(BranchError::LockCleanupUncertain);}
+        attempt?;
+        Ok(preview.clone())
+    }
+
+
     pub fn parse(bytes: &[u8]) -> Result<Vec<Commit>, HistoryError> {
         if bytes.is_empty() { return Ok(Vec::new()); }
         let fields = bytes.strip_suffix(&[0]).ok_or(HistoryError::Invalid)?;
@@ -1465,20 +1760,20 @@ pub fn commit_button<H: ReviewHost + 'static>(host: &H, p: &Pal, sid: &str) -> O
     let open = state.for_session(sid, &base, &dir).is_some();
     if !open && commit_target(host, sid).is_none() { return None; }
     let label = if open { wording("Вернуться к изменениям", "Back to changes") } else { wording("Коммит из индекса", "Commit staged changes") };
-    let disabled = state.busy() || host.review().git_stage.busy();
+    let disabled = state.busy() || host.review().git_stage.busy() || host.review().git_branch.busy();
     let sid = sid.to_owned();
     Some(row().key("android-git-commit-button").w_full().min_h(44.0).center().px(8.0)
         .role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled)
         .focus_default(p).hover(p.hover).press(p.pressed)
         .child(text(label).font(UI_MED).color(p.text).wrap())
         .on_press(move |s: &mut H, tx: &mut Tx| {
-            if commit_here(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_commit.busy() || s.review().git_stage.busy() { return; }
+            if commit_here(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_commit.busy() || s.review().git_stage.busy() || s.review().git_branch.busy() { return; }
             if s.review().git_commit.for_session(&sid, &base, &dir).is_some() {
                 s.review_mut().git_commit.open = None;
                 s.review_mut().git_commit.edit = rune::TextEdit::default();
                 tx.instant(); return;
             }
-            if commit_target(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_stage.busy() { return; }
+            if commit_target(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_stage.busy() || s.review().git_branch.busy() { return; }
             let queue = s.server_jobs_token();
             let state = &mut s.review_mut().git_commit;
             state.next = state.next.wrapping_add(1);
@@ -1523,7 +1818,7 @@ pub fn commit_panel<H: ReviewHost + 'static>(host: &H, p: &Pal, sid: &str) -> Op
                 .selection_style(p.field_selection).on_edit(|s: &mut H| &mut s.review_mut().git_commit.edit)
                 .build(&opencode_ui::palette::kit(p)).key("android-git-commit-message");
             let confirm = wording("Создать локальный коммит", "Create local commit");
-            let disabled = state.edit.preedit().is_some() || !history_reader::valid_message(&state.edit.text) || commit_target(host, sid).is_none() || host.review().git_stage.busy();
+            let disabled = state.edit.preedit().is_some() || !history_reader::valid_message(&state.edit.text) || commit_target(host, sid).is_none() || host.review().git_stage.busy() || host.review().git_branch.busy();
             let sid = sid.to_owned(); let generation = open.generation;
             list = list.child(text(label).font(UI_MED).color(p.text)).child(input)
                 .child(text(wording("Одна строка, не больше 240 байт UTF-8", "One line, at most 240 UTF-8 bytes")).font(UI).color(p.muted).wrap())
@@ -1532,7 +1827,7 @@ pub fn commit_panel<H: ReviewHost + 'static>(host: &H, p: &Pal, sid: &str) -> Op
                     .focus_default(p).hover(p.hover).press(p.pressed)
                     .child(text(confirm).font(UI_MED).color(p.text).wrap())
                     .on_press(move |s: &mut H, tx: &mut Tx| {
-                        if commit_target(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_stage.busy() { return; }
+                        if commit_target(s, &sid) != Some((base.clone(), dir.clone())) || s.review().git_stage.busy() || s.review().git_branch.busy() { return; }
                         let state = &s.review().git_commit;
                         let Some(open) = state.for_session(&sid, &base, &dir).filter(|o| o.generation == generation) else { return; };
                         let CommitPhase::Ready(preview) = &open.phase else { return; };
@@ -1673,13 +1968,13 @@ pub fn stage_button<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
     let state=&host.review().git_stage;
     let open=state.for_session(sid,&base,&dir).is_some();
     if !open&&stage_target(host,sid).is_none(){return None;}
-    let disabled=state.busy()||host.review().git_commit.busy();
+    let disabled=state.busy()||host.review().git_commit.busy()||host.review().git_branch.busy();
     let label=if open{wording("Вернуться к изменениям","Back to changes")}else{wording("Выбрать файлы для индекса","Stage tracked files")};
     let sid=sid.to_owned();
     Some(row().key("android-git-stage-button").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed)
         .child(text(label).font(UI_MED).color(p.text).wrap())
         .on_press(move|s:&mut H,tx:&mut Tx|{
-            if !s.android_stage_target_active(&sid)||commit_here(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_stage.busy()||s.review().git_commit.busy(){return;}
+            if !s.android_stage_target_active(&sid)||commit_here(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_stage.busy()||s.review().git_commit.busy()||s.review().git_branch.busy(){return;}
             if s.review().git_stage.for_session(&sid,&base,&dir).is_some(){s.review_mut().git_stage.open=None;tx.instant();return;}
             if stage_target(s,&sid)!=Some((base.clone(),dir.clone())){return;}
             let (candidates,truncated)=stage_candidates(s,&sid,&base);
@@ -1692,13 +1987,13 @@ pub fn unstage_button<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>
     let (base,dir)=stage_target(host,sid)?;
     let state=&host.review().git_stage;
     if state.for_session(sid,&base,&dir).is_some(){return None;}
-    let disabled=state.busy()||host.review().git_commit.busy();
+    let disabled=state.busy()||host.review().git_commit.busy()||host.review().git_branch.busy();
     let label=wording("Снять отслеживаемые файлы с индекса","Unstage tracked files");
     let sid=sid.to_owned();
     Some(row().key("android-git-unstage-button").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed)
         .child(text(label).font(UI_MED).color(p.text).wrap())
         .on_press(move|s:&mut H,tx:&mut Tx|{
-            if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_stage.busy()||s.review().git_commit.busy(){return;}
+            if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_stage.busy()||s.review().git_commit.busy()||s.review().git_branch.busy(){return;}
             if s.review().git_stage.for_session(&sid,&base,&dir).is_some(){return;}
             let queue=s.server_jobs_token();
             let state=&mut s.review_mut().git_stage;state.next=state.next.wrapping_add(1);
@@ -1740,12 +2035,12 @@ pub fn stage_panel<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
                     }));
             }
             let label=wording("Проверить выбранные файлы","Review selected files");
-            let disabled=selected.is_empty()||stage_target(host,sid).is_none()||host.review().git_commit.busy();
+            let disabled=selected.is_empty()||stage_target(host,sid).is_none()||host.review().git_commit.busy()||host.review().git_branch.busy();
             let sid=sid.to_owned();let generation=open.generation;
             list=list.child(text(format!("{}: {}/20",wording("Выбрано","Selected"),selected.len())).font(UI).color(p.muted))
                 .child(row().key("android-git-stage-review").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed).child(text(label).font(UI_MED).color(p.text).wrap())
                     .on_press(move|s:&mut H,tx:&mut Tx|{
-                        if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_commit.busy(){return;}
+                        if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_commit.busy()||s.review().git_branch.busy(){return;}
                         let Some(open)=s.review().git_stage.for_session(&sid,&base,&dir).filter(|o|o.generation==generation)else{return;};
                         let StagePhase::Choosing{selected,..}=&open.phase else{return;};
                         if selected.is_empty()||selected.len()>20{return;}
@@ -1772,11 +2067,11 @@ pub fn stage_panel<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
                     .child(text(f.path.clone()).font(UI_MED).color(p.text).wrap_anywhere()).child(text(detail).font(UI).color(p.muted).wrap_anywhere()));
             }
             let label=if unstage{wording("Снять выбранные файлы с индекса","Unstage selected files (index only)")}else{wording("Добавить выбранные файлы в индекс","Stage selected files")};
-            let disabled=stage_target(host,sid).is_none()||host.review().git_commit.busy();
+            let disabled=stage_target(host,sid).is_none()||host.review().git_commit.busy()||host.review().git_branch.busy();
             let sid=sid.to_owned();let generation=open.generation;
             list=list.child(row().key("android-git-stage-confirm").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed).child(text(label).font(UI_MED).color(p.text).wrap())
                 .on_press(move|s:&mut H,tx:&mut Tx|{
-                    if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_commit.busy(){return;}
+                    if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_commit.busy()||s.review().git_branch.busy(){return;}
                     let Some(open)=s.review().git_stage.for_session(&sid,&base,&dir).filter(|o|o.generation==generation)else{return;};
                     let StagePhase::Ready(preview)=&open.phase else{return;};
                     if preview.operation!=open.operation{return;}
@@ -1811,6 +2106,184 @@ pub(super) fn stage_completed(host:&mut dyn ReviewHost,sid:&str,base:&str,dir:&s
         if commit.open.as_ref().is_some_and(|o|o.base==base&&o.dir==dir)&&!commit.busy(){commit.open=None;commit.edit=rune::TextEdit::default();}
         if commit_here(host,sid)==Some((base.to_owned(),dir.to_owned())){super::note_branch_updated(host,dir,None);super::refresh(host,sid);}
     }
+    tx.instant();
+}
+
+
+// Branch creation has its own two-step confirmation and async scope. Reuse
+// the active local Review target and interlock all three Git write workflows.
+#[derive(Hash)]
+enum BranchPhase {
+    Loading, Naming(BranchBase), Reviewing(BranchSelection), Ready(BranchPreview),
+    Running, Done(Result<BranchPreview,BranchError>), Failed(BranchError),
+}
+struct BranchOpen { sid:String, base:String, dir:String, generation:u64, phase:BranchPhase, queue:Option<std::sync::Weak<()>> }
+impl BranchOpen {
+    fn alive(&self)->bool{self.queue.as_ref().is_none_or(|q|q.strong_count()>0)}
+    fn matches(&self,sid:&str,base:&str,dir:&str)->bool{self.sid==sid&&self.base==base&&self.dir==dir}
+}
+#[derive(Default)]
+pub struct BranchUi { next:u64, open:Option<BranchOpen>, edit:rune::TextEdit }
+impl std::hash::Hash for BranchUi {
+    fn hash<H:std::hash::Hasher>(&self,h:&mut H){
+        use std::hash::Hash;
+        self.next.hash(h);
+        self.open.as_ref().map(|o|(&o.sid,&o.base,&o.dir,o.generation,&o.phase,o.alive())).hash(h);
+        (&self.edit.text,self.edit.anchor,self.edit.focus,self.edit.focused,self.edit.preedit()).hash(h);
+    }
+}
+impl BranchUi {
+    fn for_session(&self,sid:&str,base:&str,dir:&str)->Option<&BranchOpen>{self.open.as_ref().filter(|o|o.matches(sid,base,dir))}
+    fn busy(&self)->bool{self.open.as_ref().is_some_and(|o|matches!(o.phase,BranchPhase::Running)&&o.alive())}
+}
+pub fn read_branch_base(server:&opencode_kit::client::Server,base:&str,dir:&str)->Result<BranchBase,BranchError>{
+    let(git,home)=commit_paths(server,base)?;
+    history_reader::read_branch_base(&git,&home,std::path::Path::new(dir))
+}
+pub fn read_branch_preview(server:&opencode_kit::client::Server,base:&str,dir:&str,selection:&BranchSelection)->Result<BranchPreview,BranchError>{
+    let(git,home)=commit_paths(server,base)?;
+    history_reader::preview_branch(&git,&home,std::path::Path::new(dir),selection)
+}
+pub fn write_branch(server:&opencode_kit::client::Server,base:&str,dir:&str,preview:&BranchPreview)->Result<BranchPreview,BranchError>{
+    let(git,home)=commit_paths(server,base)?;
+    history_reader::create_branch(&git,&home,std::path::Path::new(dir),preview)
+}
+fn branch_error(error:&BranchError)->&'static str {
+    match error{
+        BranchError::InvalidName=>wording("Недопустимое имя ветки. Используйте короткое имя из латинских букв, цифр, тире, точки, подчёркивания и /, например feature/demo.","Invalid branch name. Use a short portable name such as feature/demo (letters, digits, -, _, . and /)."),
+        BranchError::Exists=>wording("Такая ветка или конфликтующее имя уже существует. Ничего не перезаписано.","A branch or conflicting name already exists. Nothing was overwritten."),
+        BranchError::Stale=>wording("Текущая ветка, коммит или настройки репозитория изменились. Вернитесь назад и проверьте снова.","The current branch, commit or repository changed. Go back and review again."),
+        BranchError::Uncertain=>wording("Результат создания ветки неизвестен. Проверьте локальные ветки перед повтором. Автоматического повтора не будет.","Branch creation outcome is unknown. Check local refs before retrying. No automatic retry."),
+        BranchError::LockCleanupUncertain=>wording("Не удалось подтвердить освобождение блокировок Git. Новая ветка уже может существовать. Проверьте ветки и блокировки перед повтором; вручную ничего не удалялось.","Could not verify Git lock cleanup. The new branch may already exist; check refs and locks before retrying. No locks were manually removed."),
+        BranchError::Guard(CommitError::Outside)=>wording("Создание ветки доступно только в локальном проекте OpenCode.","Branch creation is available only in a local OpenCode project."),
+        BranchError::Guard(CommitError::Failed)=>wording("Не удалось создать ветку. Проверьте состояние Git.","Could not create the branch. Check Git status."),
+        BranchError::Guard(CommitError::Unsupported)=>wording("Нужен обычный локальный репозиторий с текущей веткой и коммитом. Особые конфигурации, операции и хуки не поддерживаются.","Requires an ordinary local repository with an existing checked-out branch and commit. Special config, hooks and unfinished operations are unsupported."),
+        BranchError::Guard(error)=>commit_error(error),
+    }
+}
+fn other_git_write_busy(host:&dyn ReviewHost)->bool{host.review().git_stage.busy()||host.review().git_commit.busy()}
+pub fn branch_button<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
+    if !host.android_stage_target_active(sid){return None;}
+    let(base,dir)=commit_here(host,sid)?;
+    let state=&host.review().git_branch;
+    let open=state.for_session(sid,&base,&dir).is_some();
+    if !open&&stage_target(host,sid).is_none(){return None;}
+    let disabled=state.busy()||other_git_write_busy(host);
+    let label=if open{wording("Вернуться к изменениям","Back to changes")}else{wording("Создать локальную ветку","Create local branch")};
+    let sid=sid.to_owned();
+    Some(row().key("android-git-branch-button").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed)
+        .child(text(label).font(UI_MED).color(p.text).wrap())
+        .on_press(move|s:&mut H,tx:&mut Tx|{
+            if !s.android_stage_target_active(&sid)||commit_here(s,&sid)!=Some((base.clone(),dir.clone()))||s.review().git_branch.busy()||other_git_write_busy(s){return;}
+            if s.review().git_branch.for_session(&sid,&base,&dir).is_some(){
+                let state=&mut s.review_mut().git_branch;state.open=None;state.edit=rune::TextEdit::default();tx.instant();return;
+            }
+            if stage_target(s,&sid)!=Some((base.clone(),dir.clone())){return;}
+            let queue=s.server_jobs_token();
+            let state=&mut s.review_mut().git_branch;state.next=state.next.wrapping_add(1);let generation=state.next;
+            state.edit=rune::TextEdit::default();
+            state.open=Some(BranchOpen{sid:sid.clone(),base:base.clone(),dir:dir.clone(),generation,phase:BranchPhase::Loading,queue});
+            s.spawn_job(ReviewJob::ReadGitBranchBase{session_id:sid.clone(),base:base.clone(),dir:dir.clone(),generation});tx.instant();
+        }))
+}
+fn branch_origin_lines(p:&Pal,origin:&BranchBase)->El{
+    col().w_full().min_w(0.0).gap(4.0)
+        .child(text(format!("{}: {}",wording("Проверенная исходная ветка","Reviewed source branch"),origin.branch)).font(UI_MED).color(p.text).wrap_anywhere())
+        .child(text(format!("{}: {}",wording("Точный коммит","Exact commit"),origin.parent)).font(UI).color(p.text).wrap_anywhere())
+}
+pub fn branch_panel<H:ReviewHost+'static>(host:&H,p:&Pal,sid:&str)->Option<El>{
+    use opencode_ui::scroller::{Bar,scroller};
+    use rune_kit::TextInput;
+    if !host.android_stage_target_active(sid){return None;}
+    let(base,dir)=commit_here(host,sid)?;
+    let state=&host.review().git_branch;
+    let open=state.for_session(sid,&base,&dir)?;
+    let mut list=col().key("android-git-branch-list").w_full().min_w(0.0).gap(10.0).px(12.0).py(10.0)
+        .child(text(wording("Создание ветки без переключения","Create a branch without switching")).font(UI_MED).color(p.text).wrap())
+        .child(text(dir.clone()).font(UI).color(p.muted).wrap_anywhere());
+    match &open.phase{
+        BranchPhase::Loading if open.alive()=>list=list.child(text(wording("Чтение текущей ветки Git.","Reading current Git branch.")).font(UI).color(p.muted).wrap()),
+        BranchPhase::Reviewing(_) if open.alive()=>list=list.child(text(wording("Проверка точного имени и коммита.","Checking exact name and commit.")).font(UI).color(p.muted).wrap()),
+        BranchPhase::Running if open.alive()=>list=list.child(text(wording("Создание локальной ветки.","Creating local branch.")).font(UI).color(p.muted).wrap()),
+        BranchPhase::Loading|BranchPhase::Reviewing(_)=>list=list.child(text(wording("Проверка прервана. Вернитесь назад и проверьте снова.","Review interrupted. Go back and review again.")).font(UI).color(p.danger).wrap()),
+        BranchPhase::Running=>list=list.child(text(branch_error(&BranchError::Uncertain)).font(UI).color(p.danger).wrap()),
+        BranchPhase::Failed(error)|BranchPhase::Done(Err(error))=>list=list.child(text(branch_error(error)).font(UI).color(p.danger).wrap()),
+        BranchPhase::Done(Ok(preview))=>list=list.child(text(wording("Локальная ветка создана","Local branch created")).font(UI_MED).color(p.success).wrap())
+            .child(text(preview.target.clone()).font(UI_MED).color(p.text).wrap_anywhere())
+            .child(branch_origin_lines(p,&preview.origin))
+            .child(text(wording("Переключения не было. Индекс и рабочие файлы не затронуты; ветка не отправлена на сервер.","No checkout was performed. Index and working files were not touched; nothing was pushed.")).font(UI).color(p.muted).wrap()),
+        BranchPhase::Naming(origin)=>{
+            list=list.child(branch_origin_lines(p,origin));
+            let label=wording("Имя новой ветки","New branch name");
+            let input=TextInput::new(&state.edit).large().width(None).label(label).max_len(80)
+                .selection_style(p.field_selection).on_edit(|s:&mut H|&mut s.review_mut().git_branch.edit)
+                .build(&opencode_ui::palette::kit(p)).key("android-git-branch-name");
+            let valid=history_reader::valid_branch_name(&state.edit.text)&&state.edit.preedit().is_none();
+            let disabled=!valid||stage_target(host,sid).is_none()||other_git_write_busy(host);
+            let name=state.edit.text.clone();
+            list=list.child(text(label).font(UI_MED).color(p.text)).child(input)
+                .child(text(wording("Например feature/demo. До 80 символов. Создаётся только локальная ссылка на текущий коммит.","For example feature/demo, up to 80 characters. Only a local ref at the current commit is created.")).font(UI).color(p.muted).wrap());
+            if !name.is_empty()&&!valid&&state.edit.preedit().is_none(){list=list.child(text(branch_error(&BranchError::InvalidName)).font(UI).color(p.danger).wrap());}
+            let label=wording("Проверить новую ветку","Review new branch");
+            let sid=sid.to_owned();let generation=open.generation;
+            list=list.child(row().key("android-git-branch-review").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed)
+                .child(text(label).font(UI_MED).color(p.text).wrap())
+                .on_press(move|s:&mut H,tx:&mut Tx|{
+                    if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||other_git_write_busy(s){return;}
+                    let state=&s.review().git_branch;
+                    let Some(open)=state.for_session(&sid,&base,&dir).filter(|o|o.generation==generation)else{return;};
+                    let BranchPhase::Naming(origin)=&open.phase else{return;};
+                    if state.edit.preedit().is_some()||!history_reader::valid_branch_name(&state.edit.text){return;}
+                    let selection=BranchSelection{origin:origin.clone(),name:state.edit.text.clone()};
+                    let queue=s.server_jobs_token();let state=&mut s.review_mut().git_branch;
+                    if let Some(open)=&mut state.open{open.phase=BranchPhase::Reviewing(selection.clone());open.queue=queue;}
+                    state.edit.focused=false;
+                    s.spawn_job(ReviewJob::PreviewGitBranch{session_id:sid.clone(),base:base.clone(),dir:dir.clone(),generation,selection});tx.instant();
+                }));
+        }
+        BranchPhase::Ready(preview)=>{
+            list=list.child(branch_origin_lines(p,&preview.origin))
+                .child(text(format!("{}: {}",wording("Новая локальная ссылка","New local ref"),preview.target)).font(UI_MED).color(p.text).wrap_anywhere())
+                .child(text(wording("Будет создана только эта новая ветка на указанном коммите. Текущая ветка, индекс и рабочие файлы не изменятся. Неподготовленные и подготовленные к коммиту изменения не входят в новую ссылку. Никакой отправки или отслеживания удалённой ветки.","Only this new branch at the exact commit will be created. Current branch, index and working files stay unchanged. Uncommitted staged or unstaged changes are not part of the new ref. No push or remote tracking.")).font(UI).color(p.muted).wrap());
+            let disabled=stage_target(host,sid).is_none()||other_git_write_busy(host);
+            let label=wording("Создать ветку без переключения","Create branch (no checkout)");
+            let sid=sid.to_owned();let generation=open.generation;
+            list=list.child(row().key("android-git-branch-confirm").w_full().min_h(44.0).center().px(8.0).role("button").label(label).radius(4.0).fill(p.q.neutral).disabled(disabled).focus_default(p).hover(p.hover).press(p.pressed)
+                .child(text(label).font(UI_MED).color(p.text).wrap())
+                .on_press(move|s:&mut H,tx:&mut Tx|{
+                    if stage_target(s,&sid)!=Some((base.clone(),dir.clone()))||other_git_write_busy(s){return;}
+                    let Some(open)=s.review().git_branch.for_session(&sid,&base,&dir).filter(|o|o.generation==generation)else{return;};
+                    let BranchPhase::Ready(preview)=&open.phase else{return;};
+                    let request=preview.clone();let queue=s.server_jobs_token();
+                    if let Some(open)=&mut s.review_mut().git_branch.open{open.phase=BranchPhase::Running;open.queue=queue;}
+                    s.spawn_job(ReviewJob::CreateLocalGitBranch{session_id:sid.clone(),base:base.clone(),dir:dir.clone(),generation,request});tx.instant();
+                }));
+        }
+    }
+    Some(scroller("android-git-branch-scroll").bar(Bar::MenuScroll).build::<H>(p,col().w_full().grow(1.0).min_h(0.0),list))
+}
+pub(super) fn branch_base_completed(host:&mut dyn ReviewHost,sid:&str,base:&str,dir:&str,generation:u64,result:Result<BranchBase,BranchError>,tx:&mut Tx){
+    let Some(open)=&mut host.review_mut().git_branch.open else{return;};
+    if !open.matches(sid,base,dir)||open.generation!=generation||!matches!(open.phase,BranchPhase::Loading){return;}
+    open.phase=match result{Ok(origin)=>BranchPhase::Naming(origin),Err(error)=>BranchPhase::Failed(error)};tx.instant();
+}
+pub(super) fn branch_preview_completed(host:&mut dyn ReviewHost,sid:&str,base:&str,dir:&str,generation:u64,result:Result<BranchPreview,BranchError>,tx:&mut Tx){
+    let Some(open)=&mut host.review_mut().git_branch.open else{return;};
+    if !open.matches(sid,base,dir)||open.generation!=generation{return;}
+    let BranchPhase::Reviewing(selection)=&open.phase else{return;};
+    open.phase=match result{
+        Ok(preview) if preview.origin==selection.origin&&preview.target==format!("refs/heads/{}",selection.name)=>BranchPhase::Ready(preview),
+        Ok(_)=>BranchPhase::Failed(BranchError::Stale),
+        Err(error)=>BranchPhase::Failed(error),
+    };tx.instant();
+}
+pub(super) fn branch_completed(host:&mut dyn ReviewHost,sid:&str,base:&str,dir:&str,generation:u64,result:Result<BranchPreview,BranchError>,tx:&mut Tx){
+    let state=&mut host.review_mut().git_branch;
+    let Some(open)=&mut state.open else{return;};
+    if !open.matches(sid,base,dir)||open.generation!=generation||!matches!(open.phase,BranchPhase::Running){return;}
+    open.phase=BranchPhase::Done(result);state.edit=rune::TextEdit::default();
+    // HEAD, index and working tree stay unchanged; do not trigger a diff
+    // refresh here. The existing base-branch picker requests fresh refs.
     tx.instant();
 }
 

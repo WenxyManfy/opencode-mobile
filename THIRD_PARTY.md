@@ -4,11 +4,10 @@ OpenCode Mobile — независимый порт [OpenCode](https://github.co
 
 | Компонент | Источник и условия |
 | --- | --- |
-| OpenCode | [MIT · Copyright © 2025 opencode](https://github.com/anomalyco/opencode/blob/0bca64a044e2313bc4120aabb9b7eef995dcee1c/LICENSE) |
-| OpenCode Desktop | [MIT · Copyright © 2026 Anomaly](https://github.com/anomalyco/opencode/blob/0bca64a044e2313bc4120aabb9b7eef995dcee1c/packages/desktop/LICENSE) · [Уведомления о сторонних компонентах](https://github.com/anomalyco/opencode/blob/0bca64a044e2313bc4120aabb9b7eef995dcee1c/packages/desktop/THIRD_PARTY_NOTICES.md) |
-| Rune | [MIT · Copyright © 2026 Anomaly](https://github.com/anomalyco/rune/blob/68bbb641ccfa3d4f0539004b57fbacc8cc7c52cd/LICENSE) |
+| OpenCode | [MIT · Copyright © 2025 opencode](https://github.com/anomalyco/opencode/blob/e78283a2217c8c7501c5b45a4687ab1781f8e8c2/LICENSE) |
+| OpenCode Desktop | [MIT · Copyright © 2026 Anomaly](https://github.com/anomalyco/opencode/blob/e78283a2217c8c7501c5b45a4687ab1781f8e8c2/packages/desktop/LICENSE) · [Уведомления о сторонних компонентах](https://github.com/anomalyco/opencode/blob/e78283a2217c8c7501c5b45a4687ab1781f8e8c2/packages/desktop/THIRD_PARTY_NOTICES.md) |
+| Rune | [MIT · Copyright © 2026 Anomaly](https://github.com/anomalyco/rune/blob/591bc516d500b169855c176a50eab40f38c11dec/LICENSE) |
 | Bun | [Файл лицензий Bun 1.4.4](https://github.com/oven-sh/bun/blob/bun-v1.4.4/LICENSE.md) |
-| Public page reader | [Отдельный Cargo.toml](android/public-reader/Cargo.toml) и [Cargo.lock](android/public-reader/Cargo.lock); ureq 3.5.0, rustls 0.23.46; лицензии зависимостей включаются в APK как assets/licenses/PublicReader.txt. |
 | Ghostty и ripgrep | [Ghostty](android/licenses/Ghostty.txt) · [ripgrep](android/licenses/ripgrep.txt) |
 | Git, cURL и Mbed TLS | [Версии, исходники и SHA-256](android/git.json) · [Сценарий сборки](scripts/git-android.ts) |
 
@@ -17,8 +16,6 @@ OpenCode Mobile — независимый порт [OpenCode](https://github.co
 ## Исходный код Git для Android
 
 Рядом с APK в [Releases](https://github.com/WenxyManfy/opencode-mobile/releases) размещён архив `Git-2.56.1-android-sources.zip`. Он содержит исходные архивы Git и библиотек, лицензии и сценарии сборки. Инструкция находится в `README.txt` внутри архива. Файл `.sha256` позволяет проверить загрузку. Команда `bun run check` также сверяет исходные архивы с манифестом в APK.
-
-Условия ниже относятся к указанным компонентам. Отдельная лицензия для самостоятельного кода порта в репозитории не указана.
 
 ## Лицензия MIT для кода OpenCode, Desktop и Rune
 

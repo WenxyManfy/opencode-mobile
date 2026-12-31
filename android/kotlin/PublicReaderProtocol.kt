@@ -13,8 +13,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 // No Android, WebView, model, connection, persistence or logging APIs in this
 // boundary. The executable's stdin/stdout are the only communications channel.
 internal sealed interface PublicReaderReply {
-    class Text(val text: String, val truncated: Boolean) : PublicReaderReply {
-        override fun toString(): String = "PublicReaderText(${text.length} chars, truncated=$truncated)"
+    class Text(val text: String, val truncated: Boolean, links: List<String> = emptyList()) : PublicReaderReply {
+        val links: List<String> = links.toList()
+        override fun toString(): String = "PublicReaderText(${text.length} chars, truncated=$truncated, links=${links.size})"
     }
     enum class Failure : PublicReaderReply {
         INVALID_URL, DENIED, BUSY, NETWORK, TIMEOUT, REDIRECT, HTTP_STATUS,
@@ -25,23 +26,45 @@ internal sealed interface PublicReaderReply {
 internal object PublicReaderWire {
     const val MAX_URL = 2048
     const val MAX_TEXT = 16 * 1024
-    const val MAX_WIRE = MAX_TEXT + 64
-    private const val MAGIC = "OCM-READER/1"
-    private val ok = Regex("OCM-READER/1 OK ([01]) ([1-9][0-9]{0,4})")
-    private val error = Regex("OCM-READER/1 ERR ([A-Z0-9_]{1,16})")
+    const val MAX_LINKS = 8
+    const val MAX_LINK = 512
+    // At most eight 3-digit length headers plus newline and URL bytes.
+    const val MAX_WIRE = MAX_TEXT + 64 + MAX_LINKS * (MAX_LINK + 4)
+    private const val MAGIC = "OCM-READER/2"
+    private val ok = Regex("OCM-READER/2 OK ([01]) ([1-9][0-9]{0,4}) ([0-8])")
+    private val error = Regex("OCM-READER/2 ERR ([A-Z0-9_]{1,16})")
 
     // Do not trim or truncate. A truncated address could contact a different
     // path than the person chose. The broker performs authoritative validation.
-    fun request(address: String): ByteArray? {
+    private fun authorityOf(address: String): String? {
         if (address.length !in 1..MAX_URL || !address.startsWith("https://") ||
             address.any { it.code !in 0x21..0x7e || it == '?' || it == '#' || it == '\\' }) return null
         val authority = address.substring(8).substringBefore('/')
         if (authority.isEmpty() || authority.contains('@') || authority.contains('%')) return null
+        return authority
+    }
+
+    fun request(address: String): ByteArray? {
+        authorityOf(address) ?: return null
         val bytes = address.toByteArray(StandardCharsets.US_ASCII)
         return "$MAGIC GET ${bytes.size}\n".toByteArray(StandardCharsets.US_ASCII) + bytes
     }
 
-    fun parse(wire: ByteArray): PublicReaderReply {
+    // Independently validate the exact literal same-authority path; no URL
+    // normalization. The broker still authoritatively validates every Read,
+    // including the public IP/DNS/TLS checks.
+    fun matchesCandidate(address: String, candidate: String): Boolean {
+        val authority = authorityOf(address) ?: return false
+        if (candidate.length !in 1..MAX_LINK || authorityOf(candidate) != authority) return false
+        val prefix = "https://$authority"
+        if (!candidate.startsWith(prefix)) return false
+        val path = candidate.substring(prefix.length)
+        return path.startsWith("/") && !path.contains("//") &&
+            path.split('/').none { it == "." || it == ".." } &&
+            path.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "/-_.~" }
+    }
+
+    fun parse(wire: ByteArray, address: String): PublicReaderReply {
         val invalid = PublicReaderReply.Failure.PROTOCOL
         if (wire.size > MAX_WIRE) return invalid
         val newline = wire.indexOf('\n'.code.toByte())
@@ -68,8 +91,9 @@ internal object PublicReaderWire {
         }
         val success = ok.matchEntire(header) ?: return invalid
         val length = success.groupValues[2].toIntOrNull() ?: return invalid
+        val count = success.groupValues[3].toIntOrNull() ?: return invalid
         val start = newline + 1
-        if (length !in 1..MAX_TEXT || wire.size - start != length) return invalid
+        if (length !in 1..MAX_TEXT || count !in 0..MAX_LINKS || wire.size - start < length) return invalid
         val body = try {
             StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
@@ -79,8 +103,84 @@ internal object PublicReaderWire {
         if (body.isBlank()) return PublicReaderReply.Failure.EMPTY
         if (body.any { (Character.isISOControl(it) && it != '\n' && it != '\r' && it != '\t') ||
                 it in '\u202A'..'\u202E' || it in '\u2066'..'\u2069' }) return invalid
-        // This is plain text, never an HTML/Markdown document or navigation.
-        return PublicReaderReply.Text(body, success.groupValues[1] == "1")
+        val links = ArrayList<String>(count)
+        var at = start + length
+        repeat(count) {
+            val first = at
+            var size = 0
+            while (at < wire.size && wire[at] != '\n'.code.toByte()) {
+                val digit = (wire[at].toInt() and 255) - '0'.code
+                if (at - first >= 3 || digit !in 0..9 || (at == first && digit == 0)) return invalid
+                size = size * 10 + digit
+                at++
+            }
+            if (at == first || at >= wire.size || size !in 1..MAX_LINK) return invalid
+            at++
+            if (wire.size - at < size) return invalid
+            for (i in at until at + size) if ((wire[i].toInt() and 255) !in 0x21..0x7e) return invalid
+            val link = String(wire, at, size, StandardCharsets.US_ASCII)
+            if (!matchesCandidate(address, link) || links.contains(link)) return invalid
+            links.add(link)
+            at += size
+        }
+        if (at != wire.size) return invalid
+        // Text and source-address suggestions are inert. Only the user's
+        // separate Read action may initiate navigation.
+        return PublicReaderReply.Text(body, success.groupValues[1] == "1", links)
+    }
+}
+
+// Memory-only navigation model. Four complete pages maximum, including the
+// current page. No networking, persistence, URI launch or other side effects.
+// Failures/cancel/stale replies never replace a successfully rendered page.
+internal class PublicReaderHistory {
+    class Page(val address: String, val reply: PublicReaderReply.Text) {
+        override fun toString(): String = "PublicReaderPage(redacted)"
+    }
+    private class Pending(val token: Long, val address: String)
+    private var pending: Pending? = null
+    private val older = ArrayDeque<Page>()
+    var current: Page? = null
+        private set
+    val canBack: Boolean get() = pending == null && older.isNotEmpty()
+
+    fun started(token: Long, address: String) {
+        check(pending == null)
+        pending = Pending(token, address)
+    }
+
+    fun completed(token: Long, reply: PublicReaderReply): Boolean {
+        val request = pending ?: return false
+        if (request.token != token) return false
+        pending = null
+        if (reply is PublicReaderReply.Text) {
+            val last = current
+            if (last != null && last.address != request.address) {
+                older.addLast(last)
+                if (older.size > 3) older.removeFirst()
+            }
+            current = Page(request.address, reply)
+        }
+        return true
+    }
+
+    fun cancelPending() { pending = null }
+
+    fun choose(page: Page, address: String): String? {
+        if (pending != null || current !== page || address !in page.reply.links ||
+            !PublicReaderWire.matchesCandidate(page.address, address)) return null
+        return address
+    }
+
+    fun back(): Page? {
+        if (!canBack) return null
+        return older.removeLast().also { current = it }
+    }
+
+    fun clear() {
+        pending = null
+        current = null
+        older.clear()
     }
 }
 
@@ -165,7 +265,7 @@ internal class PublicReaderWorker(
         }
         val handle = PublicReaderHandle()
         return try {
-            Thread({ perform(request, handle, launch, complete) }, "ocm-public-reader").apply {
+            Thread({ perform(address, request, handle, launch, complete) }, "ocm-public-reader").apply {
                 isDaemon = true
                 start()
             }
@@ -178,7 +278,7 @@ internal class PublicReaderWorker(
     }
 
     private fun perform(
-        request: ByteArray, handle: PublicReaderHandle,
+        address: String, request: ByteArray, handle: PublicReaderHandle,
         launch: () -> PublicReaderChild, complete: (PublicReaderReply) -> Unit
     ) {
         var child: PublicReaderChild? = null
@@ -221,7 +321,7 @@ internal class PublicReaderWorker(
                         try {
                             if (bytes != null && live()) {
                                 if (!started.waitFor(remaining())) expire()
-                                if (live() && started.exitCode() == 0) result = PublicReaderWire.parse(bytes)
+                                if (live() && started.exitCode() == 0) result = PublicReaderWire.parse(bytes, address)
                             } else if (live()) {
                                 result = PublicReaderReply.Failure.PROTOCOL
                             }

@@ -188,7 +188,7 @@ class ProjectZipExportActivity : Activity() {
         root.addView(status)
         val actions = LinearLayout(this)
         save = button(words("Выбрать папку и сохранить", "Choose folder and save")) { choose() }
-        close = button(words("Закрыть", "Close")) { if (phase != Phase.WRITING) finish() }
+        close = button(words("Закрыть", "Close")) { leavePreview() }
         actions.addView(close, LinearLayout.LayoutParams(0, -2, 1f))
         actions.addView(save, LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(actions)
@@ -461,11 +461,22 @@ class ProjectZipExportActivity : Activity() {
         updateActions()
     }
 
-    @Deprecated("Back handled without canceling an in-progress write")
-    override fun onBackPressed() {
-        if (phase == Phase.WRITING) Toast.makeText(this, words("Дождитесь проверки ZIP.", "Wait for ZIP verification."), Toast.LENGTH_SHORT).show()
-        else finish()
+    private fun leavePreview() {
+        if (phase == Phase.WRITING || working.get()) {
+            Toast.makeText(this, words("Дождитесь проверки ZIP.", "Wait for ZIP verification."), Toast.LENGTH_SHORT).show()
+            return
+        }
+        // Revoke and wake the exact originating picker before the Android
+        // Activity transition. onDestroy may be delayed; it is only a fallback.
+        phase = Phase.DONE
+        alive.set(false)
+        preview = null
+        release()
+        finish()
     }
+
+    @Deprecated("Back handled without canceling an in-progress write")
+    override fun onBackPressed() { leavePreview() }
 
     override fun onDestroy() {
         alive.set(false)

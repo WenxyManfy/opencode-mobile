@@ -53,8 +53,12 @@ class PublicReaderActivity : Activity() {
     private lateinit var address: EditText
     private lateinit var read: Button
     private lateinit var cancel: Button
+    private lateinit var back: Button
     private lateinit var status: TextView
+    private lateinit var pageAddress: TextView
+    private lateinit var linkList: LinearLayout
     private lateinit var result: TextView
+    private val history = PublicReaderHistory()
     private lateinit var scroll: ScrollView
     private var running: PublicReaderHandle? = null
     private var generation = 0L
@@ -104,8 +108,8 @@ class PublicReaderActivity : Activity() {
         root.addView(header)
         root.addView(TextView(this).apply {
             text = words(
-                "Только открытые HTTPS-страницы. Сайт видит ваше подключение. Без входа, скриптов и переходов по ссылкам; текст не отправляется модели.",
-                "Public HTTPS pages only. The site sees your connection. No sign-in, scripts or link navigation; text is not sent to the model."
+                "Только публичные HTTPS-страницы. Сайт видит ваше подключение. Без входа, скриптов и автоматической навигации; текст не отправляется модели.",
+                "Public HTTPS pages only. The site sees your connection. No sign-in, scripts or automatic navigation; text is not sent to the model."
             )
             textSize = 14f
             setPadding(0, dp(8), 0, dp(8))
@@ -130,6 +134,11 @@ class PublicReaderActivity : Activity() {
             text = words("Отмена", "Cancel")
             setOnClickListener { abandon(true) }
         }
+        back = Button(this).apply {
+            text = words("Назад", "Page back")
+            setOnClickListener { pageBack() }
+        }
+        actions.addView(back, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         actions.addView(read, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         actions.addView(cancel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(actions)
@@ -168,7 +177,32 @@ class PublicReaderActivity : Activity() {
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             setPadding(0, dp(4), 0, dp(8))
         }
-        scroll.addView(result, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        val document = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isSaveEnabled = false
+            isSaveFromParentEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+        pageAddress = TextView(this).apply {
+            textSize = 14f
+            textDirection = View.TEXT_DIRECTION_LTR
+            isSaveEnabled = false
+            isSaveFromParentEnabled = false
+            autoLinkMask = 0
+            linksClickable = false
+            movementMethod = null
+            setTextIsSelectable(false)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        linkList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isSaveEnabled = false
+            isSaveFromParentEnabled = false
+        }
+        document.addView(pageAddress)
+        document.addView(linkList)
+        document.addView(result)
+        scroll.addView(document, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
         root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
         root.requestApplyInsets()
@@ -189,6 +223,64 @@ class PublicReaderActivity : Activity() {
         read.isEnabled = !busy
         cancel.isEnabled = busy
         address.isEnabled = !busy
+        back.isEnabled = !busy && history.canBack
+        for (index in 0 until linkList.childCount) linkList.getChildAt(index).isEnabled = !busy
+    }
+
+    private fun fillCandidate(page: PublicReaderHistory.Page, candidate: String) {
+        if (!visible || running != null) return
+        val exact = history.choose(page, candidate) ?: return
+        // Explicit selection fills the editable field AND shows the exact URL.
+        // No child, network, Intent or implied Read is triggered here.
+        address.setText(exact)
+        address.setSelection(exact.length)
+        status.text = words("Адрес выбран. Для загрузки нажмите «Читать».", "Address selected. Press Read page to load it.")
+    }
+
+    private fun renderPage(page: PublicReaderHistory.Page?) {
+        linkList.removeAllViews()
+        pageAddress.text = page?.address ?: ""
+        result.text = page?.reply?.text ?: ""
+        if (page != null && page.reply.links.isNotEmpty()) {
+            linkList.addView(TextView(this).apply {
+                text = words(
+                    "Непроверенные ссылки из исходного текста. Нажатие только заполняет адрес; затем нажмите «Читать». Некоторые ссылки могут быть скрыты на исходной странице.",
+                    "Untrusted links from page source. Tap to fill the address, then press Read page. Some source links may not be visible on the original page."
+                )
+                textSize = 13f
+                isSaveEnabled = false
+                isSaveFromParentEnabled = false
+                setPadding(0, dp(4), 0, dp(4))
+            })
+            for (candidate in page.reply.links) {
+                linkList.addView(Button(this).apply {
+                    // Show the exact destination, never a site-supplied label
+                    // or clickable HTML. The user must press Read separately.
+                    text = candidate
+                    isAllCaps = false
+                    textDirection = View.TEXT_DIRECTION_LTR
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    autoLinkMask = 0
+                    linksClickable = false
+                    movementMethod = null
+                    setTextIsSelectable(false)
+                    isSaveEnabled = false
+                    isSaveFromParentEnabled = false
+                    setOnClickListener { fillCandidate(page, candidate) }
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            }
+        }
+        scroll.scrollTo(0, 0)
+    }
+
+    private fun pageBack() {
+        if (!visible || running != null) return
+        val page = history.back() ?: return
+        address.setText(page.address)
+        address.setSelection(page.address.length)
+        renderPage(page)
+        controls(false)
+        status.text = words("Предыдущая страница из памяти. Запрос не выполнялся.", "Previous page from memory. No request was made.")
     }
 
     private fun startRead() {
@@ -202,7 +294,6 @@ class PublicReaderActivity : Activity() {
         val token = ++generation
         val weak = WeakReference(this)
         val dispatch = Handler(Looper.getMainLooper())
-        result.text = ""
         val start = PublicReaderWorker.shared.start(typed, { startPackagedReader(binary) }) { reply ->
             // The worker retains only a weak Activity reference. A dismissed
             // Activity or earlier generation must not land a late result.
@@ -210,6 +301,7 @@ class PublicReaderActivity : Activity() {
         }
         when (start) {
             is PublicReaderStart.Started -> {
+                history.started(token, typed)
                 running = start.handle
                 controls(true)
                 status.text = words("Читаем страницу…", "Reading page…")
@@ -225,23 +317,23 @@ class PublicReaderActivity : Activity() {
 
     private fun completed(token: Long, reply: PublicReaderReply) {
         if (!visible || isFinishing || isDestroyed || token != generation || running == null) return
+        if (!history.completed(token, reply)) return
         running = null
-        controls(false)
         when (reply) {
             is PublicReaderReply.Text -> {
                 // Inert plain text only, not Html.fromHtml, Linkify, Markdown,
                 // WebView, a browser action or an agent input.
-                result.text = reply.text
-                scroll.scrollTo(0, 0)
+                renderPage(history.current)
                 status.text = if (reply.truncated)
                     words("Текст сокращён до лимита.", "Text truncated at the reader limit.")
                 else words("Готово. Только текст.", "Done. Text only.")
             }
             is PublicReaderReply.Failure -> {
-                result.text = ""
+                // Leave the last successful page and its cached Back history.
                 status.text = message(reply)
             }
         }
+        controls(false)
     }
 
     private fun message(error: PublicReaderReply.Failure): String = when (error) {
@@ -264,11 +356,16 @@ class PublicReaderActivity : Activity() {
         generation++
         running?.cancel()
         running = null
+        history.cancelPending()
+        if (!show) history.clear()
         if (::read.isInitialized) {
+            if (!show) {
+                renderPage(null)
+                address.setText("")
+                rejectedLarge = false
+            }
             controls(false)
-            result.text = ""
             status.text = if (show) message(PublicReaderReply.Failure.CANCELLED) else ""
-            if (!show) address.setText("")
         }
     }
 

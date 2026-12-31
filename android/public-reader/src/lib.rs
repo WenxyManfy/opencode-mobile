@@ -14,6 +14,7 @@
 //! crate itself registers no UI, tool, JNI entry or automatic navigation.
 #![forbid(unsafe_code)]
 
+mod links;
 mod protocol;
 pub use protocol::serve_explicit;
 
@@ -338,20 +339,22 @@ fn error(e: Error) -> ReaderError {
     }
 }
 
-/// Bounded text only. It cannot carry active markup or an automatic navigation.
-/// The plain text is untrusted: use as plain text, or the escaped offline
-/// document below. Do not feed text or URLs from it to an agent or browser.
+/// Bounded inert text and untrusted same-origin source address suggestions.
+/// No automatic navigation. Suggestions may only populate a user-editable
+/// address; a separate explicit Read revalidates the full broker policy.
+/// Do not feed text or URLs from it to an agent or render active markup.
 #[derive(PartialEq, Eq)]
 pub struct ReaderPage {
     text: String,
     truncated: bool,
+    links: Vec<String>,
 }
 // A result may be observed in debug output by a future bridge. Never expose
 // public webpage text (which can still contain personal or sensitive content).
 impl fmt::Debug for ReaderPage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReaderPage").field("bytes", &self.text.len())
-            .field("truncated", &self.truncated).finish()
+            .field("truncated", &self.truncated).field("links", &self.links.len()).finish()
     }
 }
 
@@ -361,6 +364,9 @@ impl ReaderPage {
     }
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+    pub fn links(&self) -> &[String] {
+        &self.links
     }
 
     /// Constant offline shell, with content escaped as text. No links, images,
@@ -416,7 +422,7 @@ fn one_header<'a>(headers: &'a HeaderMap, name: header::HeaderName) -> Result<Op
 }
 
 fn fetch_with_agent(agent: &Agent, nav: Navigation) -> Result<ReaderPage, ReaderError> {
-    let mut response = agent.get(nav.uri).header("Connection", "close").call().map_err(error)?;
+    let mut response = agent.get(nav.uri.clone()).header("Connection", "close").call().map_err(error)?;
     let status = response.status().as_u16();
     if (300..400).contains(&status) {
         return Err(ReaderError::RedirectBlocked);
@@ -453,7 +459,10 @@ fn fetch_with_agent(agent: &Agent, nav: Navigation) -> Result<ReaderPage, Reader
         return Err(ReaderError::InvalidUtf8);
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| ReaderError::InvalidUtf8)?;
-    let page = if html { html_text(text) } else { plain_text(text) };
+    let mut page = if html { html_text(text) } else { plain_text(text) };
+    if html {
+        page.links = links::source_links(text, &nav.uri);
+    }
     if page.text.trim().is_empty() {
         return Err(ReaderError::Empty);
     }
@@ -529,7 +538,7 @@ impl Text {
     }
     fn finish(mut self) -> ReaderPage {
         self.out.truncate(self.out.trim_end().len());
-        ReaderPage { text: self.out, truncated: self.truncated }
+        ReaderPage { text: self.out, truncated: self.truncated, links: Vec::new() }
     }
 }
 

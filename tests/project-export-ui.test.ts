@@ -41,6 +41,26 @@ test("project ZIP wraps the exact existing local picker without replacing import
   expect(m).toContain("self.project_export.invalidate();")
   expect(m).toContain("o.project_export.invalidate();")
   expect(m).toContain("o.project_export.invalidate_if_target(target.as_ref())")
+  expect(m).toContain("o.project_export.reconcile_released()")
+  expect(m).toContain("host.reap_project_zip();")
+  expect(generated.get(app)).toContain("crate::android::export::reap_unclaimed()")
+  expect(m).toContain("let needs = host.remote_picker().open()")
+  expect(m).toContain("o.project_export.needs_reconcile(target.as_ref())")
+  expect(m).toContain("if needs && let Some(o) = host.remote_picker_mut().open_mut()")
+  // The native split branch is not the remote picker poll. The actual existing
+  // projects.home schedule bitwise-ORs home::poll, which calls Open.poll_fn.
+  // Both generated constructors bind that pointer to our amended poll.
+  expect(generated.get(app)).toContain('.schedule(crate::tick::stage::INGEST_SERVERS, "projects.home", |s, _, tx| {')
+  expect(generated.get(app)).toContain("split::poll_projects(s, tx) | home::poll(s, tx)")
+  expect(generated.get(app)).toContain("clean_dir, cmp_projects_at, home,")
+  expect(actual("features/projects/src/lib.rs")).toContain("pub mod home;")
+  expect(actual("features/projects/src/home.rs")).toContain("pub use polling::{list_view, poll, retry};")
+  const actualPoll = actual("features/projects/src/home/polling.rs")
+  expect(actualPoll).toContain("let picker_poll = host.remote_picker().open().map(|o| o.poll_fn);")
+  expect(actualPoll).toContain("let closed = picker_poll.is_some_and(|poll_fn| poll_fn(host, tx));")
+  expect(m.match(/poll_fn: poll,/g)).toHaveLength(2)
+  expect(m).toContain("if released || moved { tx.instant(); }")
+  expect(m).toContain("self.project_export.settle_preview(ticket)")
   expect(v).toContain("PickerAction::ImportZip => s.import_project_zip(tx)")
   expect(v).toContain("PickerAction::ExportProjectZip => s.export_project_zip(tx)")
   expect(v).toContain("o.importing_zip() || o.project_export_busy()")
@@ -52,11 +72,18 @@ test("project ZIP wraps the exact existing local picker without replacing import
   expect(generated.get(app)).toContain("crate::android::export::pick(self, tx)")
   expect(generated.get(app)).toContain("r.take(LIMIT + 1).read_to_end(&mut bytes)")
   const bridge = read("android/phone/export.rs")
-  expect(bridge).toContain("fn current(&self) -> bool { still_embedded(self) }")
+  expect(bridge).toContain("fn current(&self) -> bool { still_embedded(&self.ticket) }")
+  expect(bridge).toContain("let (result, retired) = {")
+  expect(bridge).toContain("(result, handoff.drain_retired())")
+  expect(bridge).toContain("};\n    for PreviewLease { ticket, notice } in retired { notice(ticket); }")
+  expect(bridge).toContain("open.settle_project_export(ticket)")
+  expect(bridge).toContain("if !ProjectsHost::remote_picker(s).open()\n        .is_some_and(|open| open.can_settle_project_export(ticket)) { return; }")
+  expect(bridge).toContain("if !ProjectsHost::remote_picker(s).open()\n        .is_some_and(|open| open.has_project_export_ticket(&ticket)) { return; }")
+  expect(bridge).toContain("deliver(Box::new(move |s: &mut App, tx: &mut Tx| settle_preview(s, &released, tx)))")
   expect(bridge).toContain("ticket.current_for_context(")
   expect(bridge).toContain('std::env::var("HOME").ok().as_deref()')
   expect(bridge).toContain('std::env::var("OPENCODE_SERVER_URL").ok().as_deref()')
-  expect(bridge.indexOf("if !accepted { return; }")).toBeLessThan(bridge.indexOf("register(prepared, ticket)"))
+  expect(bridge.indexOf("if !accepted { return; }")).toBeLessThan(bridge.indexOf("register(prepared, ticket, notice)"))
   expect(bridge).toContain("tx.open_url_redacted_then::<App>")
   expect(bridge).toContain(projectZipMarker)
   expect(bridge).not.toContain("pick_save_file")
@@ -104,6 +131,19 @@ test("private ZIP marker composes with existing preview and leaves generic Rune 
   expect(activity).toContain("window.setDecorFitsSystemWindows(false)")
   expect(activity).toContain("WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()")
   expect(activity).toContain("scroll.requestApplyInsets()")
+  expect(activity).toContain('close = button(words("Закрыть", "Close")) { leavePreview() }')
+  expect(activity).toContain("override fun onBackPressed() { leavePreview() }")
+  const leave = activity.slice(activity.indexOf("private fun leavePreview()"), activity.indexOf("override fun onDestroy()"))
+  expect(leave).toContain("if (phase == Phase.WRITING || working.get())")
+  expect(leave.indexOf("alive.set(false)")).toBeLessThan(leave.indexOf("release()"))
+  expect(leave.indexOf("release()")).toBeLessThan(leave.indexOf("finish()"))
+  expect(activity).toContain("if (!working.get()) release()")
+  const xml = read("android/AndroidManifest.xml")
+  const zip = xml.match(/<activity\b[^>]*android:name="\.ProjectZipExportActivity"[^>]*\/>/)?.[0]
+  const web = xml.match(/<activity\b[^>]*android:name="\.WebPreviewActivity"[^>]*\/>/)?.[0]
+  expect(zip).toContain('android:hardwareAccelerated="false"')
+  expect(zip).toContain('android:exported="false"')
+  expect(web).not.toContain('android:hardwareAccelerated="false"')
 })
 
 async function isolated<T>(task: (dir: string) => Promise<T>): Promise<T> {
@@ -130,10 +170,106 @@ test("actual Rust generation lease and packet handoff reject stale/duplicate/con
     // or running anything against user projects.
     await Bun.write(join(dir, "lease.rs"),
       `#[path = r#"${join(root, "android/phone/project_export_state.rs")}"#] mod state;\n` +
-      `#[path = r#"${join(root, "android/phone/project_export_handoff.rs")}"#] mod handoff;\n`)
+      `#[path = r#"${join(root, "android/phone/project_export_handoff.rs")}"#] mod handoff;\n` + `
+use std::time::Instant;
+use state::{ZipExportState, ZipTarget, ZipTicket};
+use handoff::{Handoff, HandoffLease, Packet};
+impl HandoffLease for ZipTicket {
+    fn current(&self) -> bool { self.is_current() }
+    fn finish(&self) { ZipTicket::finish(self); }
+}
+fn packet() -> Packet { Packet::new(b"{}".to_vec(), b"PK fixture".to_vec()).unwrap() }
+
+#[test]
+fn same_target_release_reconciles_exact_tracked_view_and_ignores_late_callback() {
+    let home = std::env::current_dir().unwrap().join("fixture-home");
+    let folder = home.join("projects/demo");
+    let base = "http://127.0.0.1:8123";
+    let target = ZipTarget::from_embedded(base, base, home.to_str().unwrap(), folder.to_str().unwrap(), true).unwrap();
+    let mut picker = ZipExportState::default();
+    let mut handoff = Handoff::new();
+    let now = Instant::now();
+    let token = "a".repeat(32);
+    let ticket = picker.begin(target.clone()).unwrap();
+    assert!(picker.complete(&ticket, Some(&target), None));
+    // Simulate the retained view: no rerender occurs from an atomic alone.
+    let mut rendered_disabled = picker.busy();
+    assert!(rendered_disabled);
+    assert!(!picker.needs_reconcile(Some(&target))); // active same-target poll stays read-only
+    assert!(!picker.can_settle_preview(&ticket));
+    assert!(handoff.publish(token.clone(), packet(), ticket.clone(), now));
+    assert!(handoff.take(&token, now).is_some());
+    assert!(handoff.release(&token));
+    assert!(!picker.busy()); // APK19 baseline already did this
+    assert!(!picker.invalidate_if_target(Some(&target))); // APK19 same-target poll never redrew
+    assert!(rendered_disabled);
+    assert!(picker.needs_reconcile(Some(&target)));
+    assert!(picker.can_settle_preview(&ticket));
+    // App drains the retired lease after dropping HANDOFF lock; queued tracked
+    // mutation causes this exact originating picker to rerender.
+    let retired = handoff.drain_retired();
+    assert_eq!(retired.len(), 1);
+    if picker.settle_preview(&retired[0]) { rendered_disabled = picker.busy(); }
+    assert!(!rendered_disabled);
+    assert!(!picker.can_settle_preview(&retired[0])); // no tracked mutable borrow
+    assert!(!picker.needs_reconcile(Some(&target)));
+    assert!(!picker.settle_preview(&retired[0]));
+    assert!(!handoff.release(&token));
+    assert!(handoff.drain_retired().is_empty());
+    drop(retired);
+
+    // Activity close or parent picker recreation before its queued callback:
+    // neither unrelated nor stale tickets clear a new live preview.
+    let old = picker.begin(target.clone()).unwrap();
+    assert!(picker.complete(&old, Some(&target), None));
+    let token2 = "b".repeat(32);
+    assert!(handoff.publish(token2.clone(), packet(), old.clone(), now));
+    assert!(handoff.take(&token2, now).is_some());
+    drop(picker);
+    let mut reopened = ZipExportState::default();
+    assert!(reopened.begin(target.clone()).is_none()); // old Activity owns lease
+    assert!(handoff.release(&token2));
+    let delayed = handoff.drain_retired();
+    assert_eq!(delayed.len(), 1);
+    let new = reopened.begin(target.clone()).unwrap();
+    assert!(reopened.complete(&new, Some(&target), None));
+    assert!(!reopened.can_settle_preview(&delayed[0])); // stale callback read-only
+    assert!(!reopened.settle_preview(&delayed[0]));
+    assert!(!reopened.can_settle_preview(&new));
+    assert!(!reopened.needs_reconcile(Some(&target)));
+    assert!(!reopened.settle_preview(&new)); // running preview never clears
+    assert!(reopened.busy());
+    assert!(new.is_current());
+    new.finish(); // simulate a lost wake; poll fallback must settle this once
+    assert!(reopened.needs_reconcile(Some(&target)));
+    assert!(reopened.reconcile_released());
+    assert!(!reopened.busy());
+    assert!(!reopened.reconcile_released());
+    assert!(!reopened.needs_reconcile(Some(&target)));
+    assert!(!reopened.settle_preview(&new));
+
+    // Launcher returned but Activity never claimed: existing poll can reap the
+    // unclaimed deadline without starting a timer or touching a claimed writer.
+    let unclaimed = reopened.begin(target.clone()).unwrap();
+    assert!(reopened.complete(&unclaimed, Some(&target), None));
+    let token3 = "c".repeat(32);
+    assert!(handoff.publish(token3.clone(), packet(), unclaimed, now));
+    handoff.reap(now + std::time::Duration::from_secs(59));
+    assert!(reopened.busy());
+    assert!(handoff.drain_retired().is_empty());
+    handoff.reap(now + std::time::Duration::from_secs(60));
+    let expired = handoff.drain_retired();
+    assert_eq!(expired.len(), 1);
+    // Same poll can reconcile immediately; delayed exact notice is idempotent.
+    assert!(reopened.reconcile_released());
+    assert!(!reopened.busy());
+    assert!(!reopened.settle_preview(&expired[0]));
+    assert!(!reopened.reconcile_released());
+}
+`)
     const exe = join(dir, process.platform === "win32" ? "lease.exe" : "lease")
     run(["rustc", `+${versions.rust}`, "--edition=2024", "--test", "lease.rs", "-o", exe], dir)
-    expect(run([exe, "--test-threads=1"], dir)).toContain("2 passed; 0 failed")
+    expect(run([exe, "--test-threads=1"], dir)).toContain("3 passed; 0 failed")
   })
 }, 30000)
 

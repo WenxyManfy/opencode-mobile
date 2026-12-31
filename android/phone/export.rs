@@ -14,11 +14,39 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 const MARKER: &str = "https://preview.opencodemobile.invalid/project-zip/";
-static HANDOFF: Mutex<Handoff<ZipTicket>> = Mutex::new(Handoff::new());
+type FinishNotice = Box<dyn FnOnce(ZipTicket) + Send + 'static>;
+struct PreviewLease {
+    ticket: ZipTicket,
+    notice: FinishNotice,
+}
+static HANDOFF: Mutex<Handoff<PreviewLease>> = Mutex::new(Handoff::new());
 
-impl HandoffLease for ZipTicket {
-    fn current(&self) -> bool { still_embedded(self) }
-    fn finish(&self) { ZipTicket::finish(self); }
+impl HandoffLease for PreviewLease {
+    fn current(&self) -> bool { still_embedded(&self.ticket) }
+    fn finish(&self) { self.ticket.finish(); }
+}
+
+// A JNI callback must not touch the tracked App state. Release/reap updates
+// the atomic lease under the registry lock; queue the exact-ticket completion
+// to the App's own thread only AFTER that lock has been dropped.
+fn mutate_handoff<R>(change: impl FnOnce(&mut Handoff<PreviewLease>) -> R) -> Option<R> {
+    let (result, retired) = {
+        let mut handoff = HANDOFF.lock().ok()?;
+        let result = change(&mut handoff);
+        (result, handoff.drain_retired())
+    };
+    for PreviewLease { ticket, notice } in retired { notice(ticket); }
+    Some(result)
+}
+
+fn settle_preview(s: &mut App, ticket: &ZipTicket, tx: &mut Tx) {
+    // Slot get_mut is tracked; a stale/duplicate notice must not touch it.
+    if !ProjectsHost::remote_picker(s).open()
+        .is_some_and(|open| open.can_settle_project_export(ticket)) { return; }
+    if ProjectsHost::remote_picker_mut(s).open_mut()
+        .is_some_and(|open| open.settle_project_export(ticket)) {
+        tx.instant();
+    }
 }
 
 fn wording(ru: &'static str, en: &'static str) -> &'static str {
@@ -49,7 +77,7 @@ fn reason(reason: Exclusion) -> &'static str {
     }
 }
 
-fn register(prepared: Prepared, ticket: ZipTicket) -> Option<String> {
+fn register(prepared: Prepared, ticket: ZipTicket, notice: FinishNotice) -> Option<String> {
     let manifest = serde_json::json!({
         "version": 1,
         "project": prepared.project(),
@@ -68,17 +96,18 @@ fn register(prepared: Prepared, ticket: ZipTicket) -> Option<String> {
     getrandom::fill(&mut random).ok()?;
     let mut token = String::with_capacity(32);
     for value in random { write!(token, "{value:02x}").ok()?; }
-    if HANDOFF.lock().ok()?.publish(token.clone(), packet, ticket, Instant::now()) {
+    if mutate_handoff(|handoff| handoff.publish(token.clone(), packet,
+        PreviewLease { ticket, notice }, Instant::now()))? {
         Some(token)
     } else { None }
 }
 
 fn release(token: &str) {
-    if let Ok(mut handoff) = HANDOFF.lock() { handoff.release(token); }
+    let _ = mutate_handoff(|handoff| handoff.release(token));
 }
 
 fn take(token: &str) -> Option<Packet> {
-    HANDOFF.lock().ok()?.take(token, Instant::now())
+    mutate_handoff(|handoff| handoff.take(token, Instant::now())).flatten()
 }
 
 fn still_embedded(ticket: &ZipTicket) -> bool {
@@ -90,9 +119,15 @@ fn still_embedded(ticket: &ZipTicket) -> bool {
     )
 }
 
+/// Existing picker poll (or explicit action) may reap an unclaimed packet.
+/// Handoff never expires a claimed Activity/writer. No timer or forced redraw.
+pub(crate) fn reap_unclaimed() {
+    let _ = mutate_handoff(|handoff| handoff.reap(Instant::now()));
+}
+
 /// Starts only from the user's Prepare ZIP action on the verified picker row.
 pub(crate) fn pick(s: &mut App, tx: &mut Tx) {
-    if let Ok(mut handoff) = HANDOFF.lock() { handoff.reap(Instant::now()); }
+    reap_unclaimed();
     let Some(target) = remote_picker::project_zip_target(s) else { return };
     let Some(open) = ProjectsHost::remote_picker_mut(s).open_mut() else { return };
     let Some(ticket) = open.begin_project_export(target) else {
@@ -113,6 +148,8 @@ pub(crate) fn pick(s: &mut App, tx: &mut Tx) {
 fn finish(s: &mut App, ticket: ZipTicket, result: Result<Prepared, Error>, tx: &mut Tx) {
     // Re-check the active connection, loaded selection and picker identity
     // BEFORE registering bytes or launching any preview. Never launch stale.
+    if !ProjectsHost::remote_picker(s).open()
+        .is_some_and(|open| open.has_project_export_ticket(&ticket)) { return; }
     let current = remote_picker::project_zip_target(s);
     let error = result.as_ref().err().map(message);
     let accepted = ProjectsHost::remote_picker_mut(s).open_mut()
@@ -121,8 +158,13 @@ fn finish(s: &mut App, ticket: ZipTicket, result: Result<Prepared, Error>, tx: &
     tx.instant();
     let Ok(prepared) = result else { return };
     let lease = ticket.clone();
-    let Some(token) = register(prepared, ticket) else {
+    let deliver = s.deliverer();
+    let notice = Box::new(move |released: ZipTicket| {
+        deliver(Box::new(move |s: &mut App, tx: &mut Tx| settle_preview(s, &released, tx)));
+    });
+    let Some(token) = register(prepared, ticket, notice) else {
         lease.finish();
+        settle_preview(s, &lease, tx);
         crate::status_toast::say(s, "ZIP", wording("Не удалось подготовить предпросмотр ZIP.", "Could not prepare the ZIP preview."));
         return;
     };

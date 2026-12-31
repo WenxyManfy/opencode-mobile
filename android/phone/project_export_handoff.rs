@@ -43,19 +43,34 @@ struct Pending<T> {
     lease: T,
 }
 
-pub(crate) struct Handoff<T> { pending: Option<Pending<T>> }
+pub(crate) struct Handoff<T> {
+    pending: Option<Pending<T>>,
+    retired: Vec<T>,
+}
 impl<T: HandoffLease> Handoff<T> {
-    pub(crate) const fn new() -> Self { Self { pending: None } }
+    pub(crate) const fn new() -> Self { Self { pending: None, retired: Vec::new() } }
+
+    // Only the atomic lease is finished while the registry is locked. The app
+    // drains these exact retired leases after every mutating operation and
+    // delivers tracked picker updates outside the lock, exactly once.
+    fn retire(&mut self, lease: T) {
+        lease.finish();
+        self.retired.push(lease);
+    }
+
+    pub(crate) fn drain_retired(&mut self) -> Vec<T> {
+        std::mem::take(&mut self.retired)
+    }
 
     pub(crate) fn reap(&mut self, now: Instant) {
         if self.pending.as_ref().is_some_and(|p| p.packet.is_some() && (now >= p.until || !p.lease.current())) {
-            if let Some(p) = self.pending.take() { p.lease.finish(); }
+            if let Some(p) = self.pending.take() { self.retire(p.lease); }
         }
     }
 
     pub(crate) fn publish(&mut self, token: String, packet: Packet, lease: T, now: Instant) -> bool {
         self.reap(now);
-        if !valid_token(&token) || !lease.current() || self.pending.is_some() { lease.finish(); return false; }
+        if !valid_token(&token) || !lease.current() || self.pending.is_some() { self.retire(lease); return false; }
         self.pending = Some(Pending { token, until: now + CLAIM_TTL, packet: Some(packet), lease });
         true
     }
@@ -74,7 +89,7 @@ impl<T: HandoffLease> Handoff<T> {
 
     pub(crate) fn release(&mut self, token: &str) -> bool {
         if !valid_token(token) || !self.pending.as_ref().is_some_and(|p| p.token == token) { return false; }
-        if let Some(p) = self.pending.take() { p.lease.finish(); }
+        if let Some(p) = self.pending.take() { self.retire(p.lease); }
         true
     }
 }
@@ -111,16 +126,37 @@ mod tests {
         // A claimed packet retains the lease until Activity termination.
         handoff.reap(now + CLAIM_TTL);
         assert!(weak.upgrade().is_some());
+        assert!(handoff.can_save(&token));
+        assert!(handoff.drain_retired().is_empty());
         assert!(!handoff.publish(wrong.clone(), packet(), Arc::new(AtomicBool::new(true)), now));
+        let rejected = handoff.drain_retired();
+        assert_eq!(rejected.len(), 1);
+        assert!(!rejected[0].load(Ordering::Acquire));
+        drop(rejected);
         weak.upgrade().unwrap().store(false, Ordering::Release);
         assert!(!handoff.can_save(&token));
         assert!(handoff.release(&token));
+        let released = handoff.drain_retired();
+        assert_eq!(released.len(), 1);
+        assert!(!released[0].load(Ordering::Acquire));
+        assert!(!handoff.release(&token));
+        assert!(handoff.drain_retired().is_empty());
+        drop(released);
         assert!(weak.upgrade().is_none());
 
         let lease = Arc::new(AtomicBool::new(true));
         let weak = Arc::downgrade(&lease);
         assert!(handoff.publish(wrong.clone(), packet(), lease, now));
+        // Existing picker poll reaps unclaimed launch at the threshold; a
+        // pre-deadline poll does not retire it or schedule another poll.
+        handoff.reap(now + Duration::from_secs(59));
+        assert!(handoff.drain_retired().is_empty());
+        handoff.reap(now + CLAIM_TTL);
         assert!(handoff.take(&wrong, now + CLAIM_TTL).is_none());
+        let expired = handoff.drain_retired();
+        assert_eq!(expired.len(), 1);
+        assert!(!expired[0].load(Ordering::Acquire));
+        drop(expired);
         assert!(weak.upgrade().is_none());
         assert!(Packet::new(vec![], vec![1]).is_none());
         assert!(Packet::new(vec![0xff], vec![1]).is_none());

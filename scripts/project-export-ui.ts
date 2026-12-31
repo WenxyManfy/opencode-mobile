@@ -24,13 +24,17 @@ export function projectExportDocuments(adapt: Adapt): Adapt {
         const anchor = "    fn import_project_zip(&mut self, _tx: &mut Tx) {}"
         return exact(src, anchor, anchor + `
     #[cfg(target_os = "android")]
-    fn export_project_zip(&mut self, _tx: &mut Tx) {}`)
+    fn export_project_zip(&mut self, _tx: &mut Tx) {}
+    #[cfg(target_os = "android")]
+    fn reap_project_zip(&mut self) {}`)
       }
       if (path === app) {
         const anchor = "    fn import_project_zip(&mut self, tx: &mut Tx) { crate::android::import_zip(self, tx); }"
         return exact(src, anchor, anchor + `
     #[cfg(target_os = "android")]
-    fn export_project_zip(&mut self, tx: &mut Tx) { crate::android::export::pick(self, tx); }`)
+    fn export_project_zip(&mut self, tx: &mut Tx) { crate::android::export::pick(self, tx); }
+    #[cfg(target_os = "android")]
+    fn reap_project_zip(&mut self) { crate::android::export::reap_unclaimed(); }`)
       }
 
       src = exact(src, "    zip: Archive,", `    zip: Archive,
@@ -54,9 +58,18 @@ export function projectExportDocuments(adapt: Adapt): Adapt {
       src = exact(src, poll, poll + `
     #[cfg(target_os = "android")]
     {
+        // Reap only an unclaimed, expired/stale packet during the existing
+        // picker poll. Never schedule frames or expire a claimed writer.
+        host.reap_project_zip();
         let target = project_zip_target(host);
-        if let Some(o) = host.remote_picker_mut().open_mut() {
-            if o.project_export.invalidate_if_target(target.as_ref()) { tx.instant(); }
+        // Tracked Slot::get_mut increments the version even without mutation.
+        // Unchanged polls must remain read-only.
+        let needs = host.remote_picker().open()
+            .is_some_and(|o| o.project_export.needs_reconcile(target.as_ref()));
+        if needs && let Some(o) = host.remote_picker_mut().open_mut() {
+            let released = o.project_export.reconcile_released();
+            let moved = o.project_export.invalidate_if_target(target.as_ref());
+            if released || moved { tx.instant(); }
         }
     }`)
       return src + '\n#[cfg(target_os = "android")]\nmod project_export_state {\n' + stateSource() + '\n}\n' + `
@@ -96,6 +109,15 @@ impl Open {
     }
     pub fn end_project_export(&mut self, ticket: &ZipTicket, current: Option<&ZipTarget>, error: Option<&'static str>) -> bool {
         self.project_export.complete(ticket, current, error)
+    }
+    pub fn can_settle_project_export(&self, ticket: &ZipTicket) -> bool {
+        self.project_export.can_settle_preview(ticket)
+    }
+    pub fn has_project_export_ticket(&self, ticket: &ZipTicket) -> bool {
+        self.project_export.has_pending_ticket(ticket)
+    }
+    pub fn settle_project_export(&mut self, ticket: &ZipTicket) -> bool {
+        self.project_export.settle_preview(ticket)
     }
 }
 `

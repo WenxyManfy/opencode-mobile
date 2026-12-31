@@ -359,3 +359,61 @@ fn dns_and_request_leases_are_nonreentrant_and_release_on_drop() {
     drop(lease);
     assert!(Lease::take(&SLOT).is_some());
 }
+
+#[test]
+fn https_source_suggestions_never_start_another_mock_request() {
+    // All socket/TLS stand-ins are in-memory. Mark the fake transport as TLS
+    // only so ureq's HTTPS request path can be exercised without a real socket;
+    // this fixture is NOT evidence of a live TLS handshake.
+    #[derive(Debug)]
+    struct MockTls(MockTransport);
+    impl Transport for MockTls {
+        fn buffers(&mut self) -> &mut dyn Buffers { self.0.buffers() }
+        fn transmit_output(&mut self, n: usize, timeout: NextTimeout) -> Result<(), Error> {
+            self.0.transmit_output(n, timeout)
+        }
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> { self.0.await_input(timeout) }
+        fn is_open(&mut self) -> bool { self.0.is_open() }
+        fn is_tls(&self) -> bool { true }
+    }
+    #[derive(Debug)]
+    struct TlsConnector(MockConnector);
+    impl Connector for TlsConnector {
+        type Out = MockTls;
+        fn connect(&self, details: &ConnectionDetails, chain: Option<()>) -> Result<Option<Self::Out>, Error> {
+            self.0.connect(details, chain).map(|result| result.map(MockTls))
+        }
+    }
+    let html = br#"<html><body><p>Reader fixture</p>
+        <a href="/next">same authority</a>
+        <a href="https://reader.example.com/another">same authority</a>
+        <a href="https://other.example.com/cross">cross origin</a>
+        <a href="https://127.0.0.1/local">private destination</a>
+        <img src="/image"><script>const text = '<a href="/script">';</script>
+        </body></html>"#;
+    let address = "https://reader.example.com/read";
+    for (mime, expected) in [
+        ("text/html", vec!["https://reader.example.com/next", "https://reader.example.com/another"]),
+        ("text/plain", Vec::new()),
+    ] {
+        let trace = Shared::default();
+        let resolver = PublicResolver(MockResolver {
+            addresses: vec!["93.184.216.34:443".parse().unwrap()], trace: trace.clone(),
+        });
+        let connector = TlsConnector(MockConnector {
+            trace: trace.clone(),
+            response: response(200, &format!("Content-Type: {mime}; charset=UTF-8\r\n"), html),
+            timeout: false,
+        });
+        let agent = Agent::with_parts(config(), connector, resolver);
+        let page = fetch_with_agent(&agent, Navigation::parse(address).unwrap()).unwrap();
+        assert_eq!(page.links(), expected);
+        let seen = trace.lock().unwrap();
+        assert_eq!(seen.resolved, [address]);
+        assert_eq!(seen.connected, [vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap()]]);
+        let request = String::from_utf8_lossy(&seen.sent);
+        assert!(request.starts_with("GET /read HTTP/1.1\r\n"));
+        assert_eq!(request.matches("GET ").count(), 1);
+        assert!(!request.contains("/next") && !request.contains("/another") && !request.contains("/image"));
+    }
+}
